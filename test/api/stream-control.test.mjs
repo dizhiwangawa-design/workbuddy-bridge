@@ -27,7 +27,7 @@ import {
   createWebSocketTransport,
 } from '../../src/websocket.js';
 
-function fakeResponse({ fail = false } = {}) {
+function fakeResponse({ fail = false, accumulateWritableLength = false } = {}) {
   const stream = new EventEmitter();
   stream.writable = true;
   stream.destroyed = false;
@@ -40,6 +40,10 @@ function fakeResponse({ fail = false } = {}) {
       code: 'ERR_STREAM_WRITE_AFTER_END',
     });
     this.raw += String(value);
+    // A real ServerResponse counts queued-but-unflushed bytes in writableLength
+    // until the write callback fires. Tests that need that accounting turn it
+    // on; the default fake never drains, so pendingBytes alone stays monotone.
+    if (accumulateWritableLength) this.writableLength += Buffer.byteLength(String(value));
     return true;
   };
   stream.end = function end() {
@@ -168,6 +172,71 @@ test('流写入超过硬阈值触发背压并且不无限缓存在 writer 中', 
   assert.equal(writer.writeData('x'.repeat(100)), false);
   assert.equal(overflow.code, 'BACKPRESSURE_OVERFLOW');
   assert.equal(overflow.code, 'BACKPRESSURE_OVERFLOW');
+});
+
+test('背压按在途字节峰值判定，不把可写队列重复计入', () => {
+  let overflow = null;
+  const res = fakeResponse({ accumulateWritableLength: true });
+  const writer = createHttpEventWriter(res, {
+    hardBytes: 1024 * 1024,
+    onOverflow: (error) => {
+      overflow = error;
+    },
+  });
+  // A single 600 KB frame fits either way, so it cannot prove anything.
+  // The bug shows up on the NEXT write: the old formula counted the 600 KB
+  // once from writableLength and again from pendingBytes, so a 1 KB follow-up
+  // frame pushed 600K + 600K + 1K past the 1 MiB budget.
+  assert.equal(writer.writeRaw(`data: ${'x'.repeat(600 * 1024)}\n\n`), true);
+  assert.equal(writer.writeRaw('data: 1\n\n'), true);
+  assert.equal(overflow, null);
+  assert.equal(writer.stats().failedCode, null);
+});
+
+test('完全不读的客户端仍在硬上限处中止', () => {
+  let overflow = null;
+  const frameBytes = 32 * 1024;
+  const res = fakeResponse({ accumulateWritableLength: true });
+  // A stalled socket never fires the write callback, so both writableLength
+  // and pendingBytes keep growing: the guard must still stop at the budget.
+  res.write = function write(value) {
+    this.writableLength += Buffer.byteLength(String(value));
+    this.raw += String(value);
+    return false;
+  };
+  const hardBytes = 1024 * 1024;
+  const writer = createHttpEventWriter(res, {
+    hardBytes,
+    onOverflow: (error) => {
+      overflow = error;
+    },
+  });
+  let accepted = 0;
+  while (writer.writeRaw(`data: ${'x'.repeat(frameBytes)}\n\n`)) {
+    accepted += 1;
+    assert.ok(accepted < 200, 'writer never overflowed');
+  }
+  assert.ok(overflow, 'expected a backpressure overflow');
+  assert.equal(overflow.code, 'BACKPRESSURE_OVERFLOW');
+  assert.equal(writer.stats().failedCode, 'BACKPRESSURE_OVERFLOW');
+  // The guard fires at the budget, not at half of it.
+  assert.ok(writer.stats().pendingBytes <= hardBytes + frameBytes + 16,
+    `pendingBytes ${writer.stats().pendingBytes} exceeded the hard budget`);
+  assert.ok(writer.stats().pendingBytes > hardBytes - frameBytes,
+    `overflow fired too early at ${writer.stats().pendingBytes}`);
+});
+
+test('连续大帧仍受硬上限保护', () => {
+  // Guards against over-correcting P0-1: two 600 KB frames cannot both fit in
+  // a 1 MiB budget, so the third write must still refuse.
+  const res = fakeResponse({ accumulateWritableLength: true });
+  const writer = createHttpEventWriter(res, {
+    hardBytes: 1024 * 1024,
+    onOverflow: () => {},
+  });
+  assert.equal(writer.writeRaw(`data: ${'x'.repeat(600 * 1024)}\n\n`), true);
+  // The second frame cannot fit: the in-flight peak is already ~600 KB.
+  assert.equal(writer.writeRaw(`data: ${'x'.repeat(600 * 1024)}\n\n`), false);
 });
 
 test('流式输出缓存只保留有界 UTF-8 尾部且不切断多字节字符', () => {
