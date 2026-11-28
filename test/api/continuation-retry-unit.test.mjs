@@ -258,3 +258,20 @@ test('自查式「确认」不是确认等待，仍然续跑', () => {
     assert.equal(decision.reason, 'turn_cut', '原因必须是截停：' + text);
   }
 });
+test('逗号后的顺序副词仍算宣布（真实停摆现场）', () => {
+  // 2026-11-28 现场：整句以「我改成…」开头，真正的宣布落在第二个分句
+  // 「，再单独创建 …」。只认句末标点会让这条整句漏判，所以顺序副词放宽到逗号后。
+  const trigger = '拆分补丁的第一段只匹配了函数签名，留下了旧函数体，导致辅助函数暂时不一致。'
+    + '我改成整段替换，把默认集成测试恢复为不依赖 test-hooks，再单独创建 feature-gated 的存储故障测试文件。';
+  const decision = decide(trigger);
+  assert.equal(decision.retry, true, '应该续跑：' + trigger);
+  assert.equal(decision.reason, 'turn_cut');
+
+  // 放宽不能把叙述带上：逗号后不是顺序副词的句子必须保持安静。
+  for (const text of [
+    '我把结果列在下面，你可以自己判断。',
+    '修好了，共改动 3 个文件，没有遗留问题。',
+  ]) {
+    assert.equal(decide(text).retry, false, '不该续跑：' + text);
+  }
+});

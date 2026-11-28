@@ -26,6 +26,14 @@
 
 ### Added
 
+- **A sequencing adverb after a comma is still an announcement.** The
+  un-subjected imperative pattern only fired at a sentence boundary, so a
+  real 2026-11-28 stall was judged `no_announcement` and never rescued:
+  「拆分补丁的第一段只匹配了函数签名……我改成整段替换，……，再单独创建
+  feature-gated 的存储故障测试文件。」 — the announcement sits after a comma.
+  The rule now also matches `，再/然后/接着/最后/另外/同时/随后` + adverb + verb,
+  deliberately not bare modal words (「，就/会/将」 really can be narration).
+  A quiet-answer regression test keeps prose from being dragged in.
 - **A turn that is waiting for the user is never treated as a cut.** The
   announcement detector now sits behind a confirmation gate
   (`awaitsConfirmation`): a last sentence that ends in `?`/`？` or contains
