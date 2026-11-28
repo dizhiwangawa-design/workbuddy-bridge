@@ -872,3 +872,46 @@ test('Case 5 · Anthropic：续跑第二轮的正文必须照常流出，流与�
   assert.equal(finalText, streamedText, '流式增量拼接必须与终态正文逐字一致');
 });
 
+
+// ---------------------------------------------------------------- Case 6
+//
+// 救援救不出来时的终态：不能说 completed。
+// 判定条件是「进了救援且两轮都没有工具调用」，不是「第二轮正文为空」——
+// 第二轮最常见的形态是又一句预告，正文非空但 calls 依然为 0。
+test('Case 6 · Responses：续跑徒劳时终态必须是 incomplete，不得宣称 completed', async (t) => {
+  const recorder = makeRecorder();
+  const { baseUrl } = await fixture(t, recorder.handler(alwaysAnnounceFrames));
+
+  const { status, raw } = await postResponses(baseUrl, {
+    model: 'deepseek-v4.1-flash',
+    tools: RESPONSES_TOOLS,
+    stream: true,
+    input: [
+      { role: 'user', content: '帮我核对 JS 实现里的 frame score。' },
+      {
+        type: 'function_call',
+        call_id: 'call_prev',
+        name: 'bash',
+        arguments: '{"command":"ls"}',
+      },
+      { type: 'function_call_output', call_id: 'call_prev', output: 'ok' },
+    ],
+  });
+
+  assert.equal(status, 200);
+  assert.equal(recorder.seen.length, 2, '必须真的尝试过一次救援');
+
+  const events = parseDataFrames(raw);
+  const terminal = events.findLast((event) => (
+    event.type === 'response.completed' || event.type === 'response.incomplete'
+  ));
+  assert.ok(terminal, '必须有终态事件');
+  assert.equal(terminal.type, 'response.incomplete', '两轮都没救出工具调用时不得宣称完成');
+  assert.equal(terminal.response.status, 'incomplete');
+  assert.equal(terminal.response.incomplete_details?.reason, 'turn_cut_exhausted');
+  assert.equal(
+    terminal.response.output.filter((item) => item.type === 'function_call').length,
+    0,
+    '这一轮确实没有工具调用',
+  );
+});

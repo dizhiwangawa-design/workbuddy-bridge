@@ -4,7 +4,9 @@ import {
   CONTINUATION_RETRY_PROMPT,
   announcesCompletion,
   announcesNextStep,
+  awaitsConfirmation,
   continuationRetryEnabled,
+  lastSentence,
   mergeReasoning,
   mergeToolCalls,
   mergeUsage,
@@ -221,4 +223,38 @@ test('mergeReasoning 依次拼接两轮推理', () => {
   assert.equal(mergeReasoning('先看 a', '再看 b'), '先看 a\n\n再看 b');
   assert.equal(mergeReasoning('', '只有第二轮'), '只有第二轮');
   assert.equal(mergeReasoning('只有第一轮', ''), '只有第一轮');
+});
+test('末句切分只认句末标点，不能按逗号切（否则确认闸会失效）', () => {
+  const text = '发现两个方向，我先确认是否需要改动数据库，再继续。';
+  assert.equal(lastSentence(text), text, '整句必须原样返回，逗号不参与切分');
+  assert.equal(awaitsConfirmation(text), true, '末句里仍要能看到「是否需要」');
+});
+
+test('等用户拍板的收尾绝不续跑（护栏）', () => {
+  const cases = [
+    '发现两个方向，我先确认是否需要改动数据库，再继续。',
+    '需要我继续吗？',
+    '请确认是否继续下一步。',
+    '我等你回复后再动手。',
+    'Would you like me to drop the table first?',
+    'Should I rotate the key before deploying?',
+  ];
+  for (const text of cases) {
+    const decision = decide(text);
+    assert.equal(decision.retry, false, '不该续跑：' + text);
+    assert.equal(decision.reason, 'awaiting_confirmation', '原因必须是确认等待：' + text);
+  }
+});
+
+test('自查式「确认」不是确认等待，仍然续跑', () => {
+  const cases = [
+    '我先确认 JS 原始实现确实带着该值。',
+    '我先确认是否存在该字段。',
+    '我先核对一下实现。',
+  ];
+  for (const text of cases) {
+    const decision = decide(text);
+    assert.equal(decision.retry, true, '应该续跑：' + text);
+    assert.equal(decision.reason, 'turn_cut', '原因必须是截停：' + text);
+  }
 });

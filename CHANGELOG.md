@@ -26,6 +26,26 @@
 
 ### Added
 
+- **A turn that is waiting for the user is never treated as a cut.** The
+  announcement detector now sits behind a confirmation gate
+  (`awaitsConfirmation`): a last sentence that ends in `?`/`？` or contains
+  `请确认` / `等你回复` / `是否需要` / `should I` / `would you like` short-circuits
+  with `awaiting_confirmation` instead of `turn_cut`. The gate reads
+  `lastSentence()`, which splits on sentence terminators only — splitting on
+  commas would cut `是否需要` out of
+  「发现两个方向，我先确认是否需要改动数据库，再继续。」 and silently disable the
+  gate, so a unit test locks that semantic down.
+- **A futile rescue no longer claims completion.** When a continuation round
+  ran and neither round produced a tool call, `/v1/responses` answers with
+  `status: "incomplete"` and `incomplete_details.reason: "turn_cut_exhausted"`
+  instead of `completed`. This is protocol honesty rather than a behavioural
+  lever: `dsh-llm-pi-ai` derives its stop reason from the presence of a
+  tool-call block alone (`lib/index.js:179`), so the client still ends the
+  turn — only the record stops lying about why.
+- **One redacted diagnostic line per tool-bearing request**
+  (`stallDiagnostic`, emitted through `debug`): `proto`, `finishReason`,
+  `retryReason`, `visibleBytes`, `callCount`, `prevRole`. No prompt text,
+  token counts, or credentials.
 - **Turn-cut recovery at the decision layer for `/v1/responses`.** Clients such
   as codex and dsh treat "no tool call in this turn" as "task finished", so a
   model that writes "接下来我会补 Sync 路由" and stops hands control back to the

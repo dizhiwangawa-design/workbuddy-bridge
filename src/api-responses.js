@@ -33,6 +33,7 @@ import {
   mergeToolCalls,
   mergeUsage,
   shouldContinueTurn,
+  stallDiagnostic,
   stripRepeatedPreamble,
 } from './continuation-retry.js';
 import {
@@ -1566,6 +1567,16 @@ export function createResponsesRuntime(options = {}) {
           maxRetries: 1,
           dsmlTruncated: result.dsmlTruncated === true,
         });
+        if (prepared.toolsDeclared) {
+          debug(stallDiagnostic({
+            proto: 'openai_responses',
+            finishReason: result.finishReason,
+            retryReason: continuation.reason,
+            visibleBytes: Buffer.byteLength(result.content || ''),
+            callCount: result.calls.length,
+            prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
+          }));
+        }
         if (continuation.retry) {
           continuationCount += 1;
           countContinuation({ cut: 1 });
@@ -1607,6 +1618,8 @@ export function createResponsesRuntime(options = {}) {
           finishReason: result.finishReason,
           requestedMax: prepared.requestedMax,
           actuallyLimited: result.usage.completion_tokens >= Number(prepared.maxOutputTokens),
+          // 进了救援却两轮都没拿到工具调用：这一轮不算完成。
+          turnCutExhausted: continuationCount > 0 && result.calls.length === 0,
           previousResponseId,
           request: prepared,
         });

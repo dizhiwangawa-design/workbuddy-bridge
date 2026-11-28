@@ -32,6 +32,7 @@ import {
   mergeToolCalls,
   mergeUsage,
   shouldContinueTurn,
+  stallDiagnostic,
 } from './continuation-retry.js';
 import { createSseParser, encodeSseEvent } from './sse.js';
 import { ApiError, sendApiError } from './api-errors.js';
@@ -1074,6 +1075,16 @@ export function createAnthropicRuntime({
         retries: continuationCount,
         maxRetries: 1,
       });
+      if (body.normalized.tools.length > 0) {
+        debug(stallDiagnostic({
+          proto: 'anthropic',
+          finishReason,
+          retryReason: continuation.reason,
+          visibleBytes: Buffer.byteLength(visibleText.value()),
+          callCount: calls.length,
+          prevRole: body.body?.messages?.at(-1)?.role ?? null,
+        }));
+      }
       if (continuation.retry) {
         continuationCount += 1;
         countContinuation(poolLoader, { cut: 1 });
@@ -2318,6 +2329,16 @@ export function createOpenAIRuntime({
         retries: continuationCount,
         maxRetries: 1,
       });
+      if (body.toolsDeclared) {
+        debug(stallDiagnostic({
+          proto: 'openai_chat',
+          finishReason,
+          retryReason: continuation.reason,
+          visibleBytes: Buffer.byteLength(visibleText.value()),
+          callCount: calls.length,
+          prevRole: body.body?.messages?.at(-1)?.role ?? null,
+        }));
+      }
       let mergedUsage = null;
       if (continuation.retry) {
         continuationCount += 1;

@@ -89,6 +89,48 @@ const ANNOUNCE_PATTERNS = [
 ];
 
 /**
+ * 「在等用户拍板」的措辞。
+ *
+ * 与宣布型互斥：宣布是「我要去做」，确认等待是「你点头我才做」。后者若被判成截停，
+ * 桥接会替用户答应下来——实测「发现两个方向，我先确认是否需要改动数据库，再继续。」
+ * 原本会被续跑。
+ *
+ * 只判末句，切分必须走 lastSentence（句末标点）：**不能按逗号切**，上面那句唯一
+ * 的逗号后面是「再继续。」，按逗号切会把「是否需要」切走，闸当场失效。
+ */
+const AWAIT_CONFIRMATION_PATTERNS = [
+  /[?？]\s*$/,
+  /请(?:你|您)?确认|确认后|等(?:你|您)回复|需要(?:你|您)确认|是否需要|要不要|可以吗|行不行|好不好/,
+  /please confirm|should i\b|let me know|do you want me to|would you like/i,
+];
+
+/** 本轮末句是否在等用户确认。 */
+export function awaitsConfirmation(text) {
+  const sentence = lastSentence(text);
+  if (!sentence.trim()) return false;
+  return AWAIT_CONFIRMATION_PATTERNS.some((pattern) => pattern.test(sentence));
+}
+
+/**
+ * 一条脱敏的判定诊断。
+ *
+ * 只报结构性事实：多轮误修的困难始终是分不清「上游没发工具调用」还是「桥接吞了」，
+ * 一行就够，不必靠体感。禁止写入正文、token 与凭据。
+ */
+export function stallDiagnostic({
+  proto, finishReason, retryReason, visibleBytes, callCount, prevRole,
+}) {
+  return 'turn-diagnostic ' + JSON.stringify({
+    proto,
+    finishReason: finishReason ?? null,
+    retryReason,
+    visibleBytes: Number(visibleBytes) || 0,
+    callCount: Number(callCount) || 0,
+    prevRole: prevRole ?? null,
+  });
+}
+
+/**
  * 「已完成」措辞，宽进：命中就不再续跑。
  *
  * 分两档：
@@ -221,6 +263,9 @@ export function shouldContinueTurn({
   }
   if (Number(callCount) > 0) return { retry: false, reason: 'has_tool_calls' };
   if (Number(retries) >= Number(maxRetries)) return { retry: false, reason: 'retry_exhausted' };
+  // 确认等待要独立短路：它既不是截停也不是收尾，排在两者之间才能既不续跑
+  // 也不被完成措辞顺手放过。
+  if (awaitsConfirmation(content)) return { retry: false, reason: 'awaiting_confirmation' };
   if (announcesCompletion(content)) return { retry: false, reason: 'completion' };
   if (!announcesNextStep(content)) return { retry: false, reason: 'no_announcement' };
   return { retry: true, reason: 'turn_cut' };
