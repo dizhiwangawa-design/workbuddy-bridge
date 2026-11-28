@@ -1001,9 +1001,12 @@ test('Case 8 · Responses(Codex)：回复 DONE 表示确实做完，终态 compl
 
   assert.equal(status, 200);
   assert.equal(recorder.seen.length, 2);
-  // 提示词里必须带上逃逸口，否则强制工具会逼模型去做已经不需要做的事。
-  const retryBody = JSON.stringify(recorder.seen[1].body?.input ?? recorder.seen[1].body ?? {});
-  assert.match(retryBody, /DONE/, '救援指令必须包含 DONE 逃逸口');
+  // 探测轮必须同时具备两个条件：哨兵在场、且强制模型发出一个调用。
+  // 具名强制在本上游不可用（tool_choice 是 Go string），所以只能靠 required。
+  const retryBody = JSON.stringify(recorder.seen[1].body ?? {});
+  assert.match(retryBody, /__wb_finish/, '探测轮必须注入哨兵工具');
+  assert.equal(recorder.seen[1].body?.tool_choice, 'required', '探测轮必须强制调用');
+  assert.match(retryBody, /summary/, '哨兵必须带 summary 参数，否则正文会被吞成空');
 
   const terminal = parseDataFrames(raw).findLast((event) => (
     event.type === 'response.completed' || event.type === 'response.incomplete'
@@ -1011,6 +1014,61 @@ test('Case 8 · Responses(Codex)：回复 DONE 表示确实做完，终态 compl
   assert.equal(terminal.type, 'response.completed', 'DONE 是诚实收尾，不是徒劳');
   assert.equal(terminal.response.status, 'completed');
   const text = JSON.stringify(terminal.response.output);
+
+// ---------------------------------------------------------------- Case 9
+//
+// 探测轮拿到哨兵调用：这就是「确实做完了」的结构化证据。哨兵本身绝不能下发——
+// protocols/responses.js 会用具名原样渲染未知工具，漏出去就是一条客户端没声明过的调用。
+function quietThenSentinelFrames({ res, round }) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (round === 1) {
+    res.write(encodeSseEvent('message', {
+      choices: [{ index: 0, delta: { content: '文档已对齐，现在做最后一次门禁。' } }],
+    }));
+    res.end(encodeSseEvent('message', {
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1100, completion_tokens: 20, total_tokens: 1120 },
+    }) + 'data: [DONE]\n\n');
+    return;
+  }
+  res.write(encodeSseEvent('message', {
+    choices: [{
+      index: 0,
+      delta: { tool_calls: [{ index: 0, id: 'call_fin', function: { name: '__wb_finish', arguments: '{"summary":"done"}' } }] },
+    }],
+  }));
+  res.end(encodeSseEvent('message', {
+    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    usage: { prompt_tokens: 1150, completion_tokens: 8, total_tokens: 1158 },
+  }) + 'data: [DONE]\n\n');
+}
+
+test('Case 9 · Responses(Codex)：探测轮调用哨兵即确认完成，哨兵不得下发', async (t) => {
+  const recorder = makeRecorder();
+  const { baseUrl } = await fixture(t, recorder.handler(quietThenSentinelFrames));
+
+  const { status, raw } = await postResponses(baseUrl, {
+    model: 'deepseek-v4.1-flash',
+    tools: RESPONSES_TOOLS,
+    stream: true,
+    input: CODEX_INPUT,
+  });
+
+  assert.equal(status, 200);
+  assert.equal(recorder.seen.length, 2, '短输出必须触发一次探测');
+
+  const terminal = parseDataFrames(raw).findLast((event) => (
+    event.type === 'response.completed' || event.type === 'response.incomplete'
+  ));
+  assert.equal(terminal.type, 'response.completed', '哨兵调用 = 确认完成');
+  assert.equal(terminal.response.status, 'completed');
+  assert.deepEqual(
+    terminal.response.output.filter((item) => item.type === 'function_call').map((item) => item.name),
+    [],
+    '哨兵调用绝不能下发给客户端',
+  );
+  assert.match(JSON.stringify(terminal.response.output), /最后一次门禁/, '第一轮正文必须保留');
+});
   assert.ok(!/DONE/.test(text), 'DONE 标记不得下发给用户');
   assert.match(text, /我把结果列在下面/, '第一轮的正文必须保留');
 });

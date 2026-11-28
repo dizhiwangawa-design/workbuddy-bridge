@@ -27,9 +27,14 @@ import {
   responsesHasToolLoop,
 } from './continuation-nudge.js';
 import {
-  CONTINUATION_RETRY_PROMPT_WITH_DONE,
+  CONTINUATION_PROBE_PROMPT,
+  FINISH_TOOL_NAME,
+  announcesCompletion,
+  announcesNextStep,
   continuationRetryEnabled,
+  finishToolDeclaration,
   isDoneMarker,
+  splitSentinelCalls,
   mergeReasoning,
   mergeToolCalls,
   mergeUsage,
@@ -1567,22 +1572,14 @@ export function createResponsesRuntime(options = {}) {
           retries: continuationCount,
           maxRetries: 1,
           dsmlTruncated: result.dsmlTruncated === true,
-          // Codex 走这条路径：工具结果在 messages 里就是 role:'tool'（见
-          // protocols/responses.js 的 *_output 归一化），所以这条结构判据可靠。
+          // 探测模式：判定只看结构（上一轮是不是工具结果 / 这轮是不是短输出），
+          // 不再猜句子语义。Codex 的工具结果在 messages 里就是 role:'tool'。
           prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
-          structuralRescue: true,
+          mode: 'probe',
+          visibleBytes: Buffer.byteLength(result.content || ''),
         });
-        if (prepared.toolsDeclared) {
-          debug(stallDiagnostic({
-            proto: 'openai_responses',
-            finishReason: result.finishReason,
-            retryReason: continuation.reason,
-            visibleBytes: Buffer.byteLength(result.content || ''),
-            callCount: result.calls.length,
-            prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
-          }));
-        }
         let rescuedAsDone = false;
+        let sentinelUsed = false;
         if (continuation.retry) {
           continuationCount += 1;
           countContinuation({ cut: 1 });
@@ -1593,28 +1590,54 @@ export function createResponsesRuntime(options = {}) {
           prepared.body.messages ??= [];
           prepared.body.messages.push({
             role: 'user',
-            content: CONTINUATION_RETRY_PROMPT_WITH_DONE,
+            content: CONTINUATION_PROBE_PROMPT,
           });
-          // 强制工具调用：判定一旦触发，救援就要真的拿到调用，不能指望模型自觉。
-          // 配上一条指令里的 DONE 逃逸口，真的做完了的回合仍然可以诚实收尾。
+          // 探测轮给模型二选一：继续做，或调用哨兵表示真的做完了。
+          // 具名强制在本上游不可用（tool_choice 是 Go string，对象会 502），
+          // 只能用 required：它强制「发出某个调用」，不指定是哪一个。
+          const probeTools = prepared.body.tools ?? (prepared.body.tools = []);
+          if (!probeTools.some((tool) => tool?.function?.name === FINISH_TOOL_NAME)) {
+            probeTools.push(finishToolDeclaration());
+          }
+          // 裁决层只放行客户端声明的工具名（arbitrateToolCalls 的 allowedToolNames）。
+          // 哨兵是桥接注入的，不登记就会连同它的调用一起被丢掉——哨兵永远看不见。
+          prepared.toolNames?.add?.(FINISH_TOOL_NAME);
           prepared.body.tool_choice = 'required';
           countContinuation({ retried: 1 });
           const outcome = await requestRound(prepared.body);
           if (outcome === 'canceled') return await cancelPromise;
           clearTimers();
           const second = settleRound();
-          // DONE 是「确实做完了」的诚实收尾：不给用户看，也不算徒劳。
-          rescuedAsDone = !second.calls.length && isDoneMarker(second.content);
+          // 哨兵调用 = 真的做完了，必须吞掉（下发给客户端会变成一个未声明的工具）；
+          // DONE 文本是 required 没被执行时的兜底。
+          const { real: secondCalls, sentinel } = splitSentinelCalls(second.calls);
+          rescuedAsDone = sentinel.length > 0
+            || (!secondCalls.length && isDoneMarker(second.content));
           // 两轮拼成一份终态：正文去重、推理接续、调用合并、token 累加。
           result = {
             content: joinContinuationText(first.content, rescuedAsDone ? '' : second.content),
             reasoning: mergeReasoning(first.reasoning, second.reasoning),
-            calls: mergeToolCalls(first.calls, second.calls, { requestId: responseId }),
+            calls: mergeToolCalls(first.calls, secondCalls, { requestId: responseId }),
             callsComplete: first.callsComplete && second.callsComplete,
             usage: mergeUsage(first.usage, second.usage),
             finishReason: second.finishReason,
           };
-          if (second.calls.length) countContinuation({ rescued: 1 });
+          if (secondCalls.length) countContinuation({ rescued: 1 });
+          sentinelUsed = sentinel.length > 0;
+        }
+        if (prepared.toolsDeclared) {
+          debug(stallDiagnostic({
+            proto: 'openai_responses',
+            finishReason: result.finishReason,
+            retryReason: continuation.reason,
+            visibleBytes: Buffer.byteLength(result.content || ''),
+            callCount: result.calls.length,
+            prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
+            // 措辞判据降级为对比字段：只留档，不参与判定。
+            announce: announcesNextStep(result.content),
+            completion: announcesCompletion(result.content),
+            sentinel: sentinelUsed,
+          }));
         }
         const finalBody = completedResponseBody({
           id: responseId,

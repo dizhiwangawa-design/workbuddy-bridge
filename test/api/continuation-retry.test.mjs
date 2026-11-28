@@ -238,23 +238,33 @@ test('续跑会把新一轮的工具调用接在同一份响应里，且不重�
   assert.ok(occurrences <= 1, `说明文字重复了 ${occurrences} 次`);
 });
 
-test('真正的最终总结不触发续跑', async (t) => {
+test('真正的最终总结：探测轮由哨兵确认后收尾', async (t) => {
   let requests = 0;
   const { baseUrl } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     requests += 1;
-    textSse(res, '全部完成。`node test/run.mjs` 73 通过 / 0 失败，`node test/api/run.mjs` 全绿。');
+    if (requests === 1) {
+      textSse(res, '全部完成。`node test/run.mjs` 73 通过 / 0 失败，`node test/api/run.mjs` 全绿。');
+      return;
+    }
+    toolSse(res, { name: '__wb_finish', args: '{"summary":"done"}' });
   });
 
   const { raw } = await post(baseUrl, { input: '跑一下测试然后告诉我结果' });
   const completed = finalResponse(raw);
 
-  assert.equal(requests, 1, '已经给出结论的收尾不该再续跑，否则用户永远收不到答复');
-  assert.equal(completed?.status, 'completed');
+  // 判定不再猜句子：短输出一律探测一轮，由模型选哨兵还是选真工具。
+  assert.equal(requests, 2, '探测轮是设计的一部分');
+  assert.equal(completed?.status, 'completed', '哨兵确认后用户仍然收到答复');
+  assert.equal(
+    (completed?.output || []).filter((item) => item.type === 'function_call').length,
+    0,
+    '哨兵不得作为工具调用下发给客户端',
+  );
 });
 
-test('已完成型收尾不续跑：多种措辞', async (t) => {
+test('已完成型收尾：每种措辞都经哨兵确认后收尾', async (t) => {
   const finals = [
     '任务全部完成，测试通过。',
     'All steps are complete; tests pass.',
@@ -267,10 +277,15 @@ test('已完成型收尾不续跑：多种措辞', async (t) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       requests += 1;
-      textSse(res, text);
+      if (requests === 1) {
+        textSse(res, text);
+        return;
+      }
+      toolSse(res, { name: '__wb_finish', args: '{"summary":"done"}' });
     });
-    await post(baseUrl, { input: '做完了吗' });
-    assert.equal(requests, 1, `不该为「${text}」续跑`);
+    const { raw } = await post(baseUrl, { input: '做完了吗' });
+    assert.equal(requests, 2, `短输出必须探测一轮：「${text}」`);
+    assert.equal(finalResponse(raw)?.status, 'completed', `哨兵确认后仍应完成：「${text}」`);
   }
 });
 

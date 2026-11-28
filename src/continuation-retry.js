@@ -43,6 +43,46 @@ export function isDoneMarker(text) {
   return /^done[.!。！]?$/i.test(String(text ?? '').trim());
 }
 
+/** 探测轮的哨兵工具名：桥接注入、客户端不可见、调用会被吞掉。 */
+export const FINISH_TOOL_NAME = '__wb_finish';
+
+/**
+ * 哨兵声明。
+ *
+ * summary 必须存在且必填：强制调用若不带参数，模型会给出一个空正文的调用，
+ * 吞掉之后客户端只看到空内容，dsh 会把它当作 EMPTY_RESPONSE。
+ */
+export function finishToolDeclaration() {
+  return {
+    type: 'function',
+    function: {
+      name: FINISH_TOOL_NAME,
+      description: 'Call this ONLY when the task is fully done and verified; put a one-line summary into summary.',
+      parameters: {
+        type: 'object',
+        properties: { summary: { type: 'string' } },
+        required: ['summary'],
+      },
+    },
+  };
+}
+
+/** 把哨兵调用从真实调用里分出来：哨兵绝不能下发给客户端。 */
+export function splitSentinelCalls(calls) {
+  const real = [];
+  const sentinel = [];
+  for (const call of calls || []) {
+    if (String(call?.name || '').trim() === FINISH_TOOL_NAME) sentinel.push(call);
+    else real.push(call);
+  }
+  return { real, sentinel };
+}
+
+/** 探测轮指令：二选一，没有第三种。 */
+export const CONTINUATION_PROBE_PROMPT = '继续。如果还有下一步没做完，直接调用工具执行它，不要描述计划或复述已经做过的事。如果你确认任务已经全部完成，只调用 '
+  + FINISH_TOOL_NAME
+  + '，并把一句话总结放进 summary。';
+
 /** 判定只看正文末尾若干字符：正文中间提到「接下来」不该触发。 */
 const TAIL_CHARS = 220;
 
@@ -139,6 +179,7 @@ export function awaitsConfirmation(text) {
  */
 export function stallDiagnostic({
   proto, finishReason, retryReason, visibleBytes, callCount, prevRole,
+  announce = null, completion = null, sentinel = null,
 }) {
   return 'turn-diagnostic ' + JSON.stringify({
     proto,
@@ -147,6 +188,9 @@ export function stallDiagnostic({
     visibleBytes: Number(visibleBytes) || 0,
     callCount: Number(callCount) || 0,
     prevRole: prevRole ?? null,
+    announce,
+    completion,
+    sentinel,
   });
 }
 
@@ -303,6 +347,9 @@ export function shouldContinueTurn({
   dsmlTruncated = false,
   prevRole = null,
   structuralRescue = false,
+  mode = 'phrase',
+  visibleBytes = null,
+  shortOutputBytes = 400,
 } = {}) {
   if (!enabled) return { retry: false, reason: 'disabled' };
   // 信封被截断（模型把工具调用标记写进正文却没写完）是「话没说完」的最强证据：
@@ -323,6 +370,20 @@ export function shouldContinueTurn({
   // 确认等待要独立短路：它既不是截停也不是收尾，排在两者之间才能既不续跑
   // 也不被完成措辞顺手放过。
   if (awaitsConfirmation(content)) return { retry: false, reason: 'awaiting_confirmation' };
+  // 探测模式：判定退化为结构事实，不再看措辞。
+  //
+  // 上一轮刚给过工具结果，或者这一轮短得像一句进度说明，就值得追问一次；追问轮
+  // 强制模型二选一（继续做 / 调用哨兵表示做完），由它的选择决定终态，而不是由
+  // 我们猜它的句子语义。完成措辞与宣布措辞在这里只作诊断对比，不参与判定。
+  if (mode === 'probe') {
+    const bytes = Number.isFinite(Number(visibleBytes))
+      ? Number(visibleBytes)
+      : String(content ?? '').length;
+    if (prevRole === 'tool' || bytes <= Number(shortOutputBytes)) {
+      return { retry: true, reason: 'probe' };
+    }
+    return { retry: false, reason: 'long_output' };
+  }
   if (announcesCompletion(content)) return { retry: false, reason: 'completion' };
   // 刚跑完工具、这一轮却零调用：模型多半只是叙述了一句就停了。这条判据只看结构，
   // 不依赖措辞表——措辞是开放集合，补不完（66 个动词、30 个模态词仍然漏）。

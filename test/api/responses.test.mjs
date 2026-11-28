@@ -1895,7 +1895,10 @@ test('Responses 跳过上游不支持的托管工具而不是 400', async (t) =>
   });
   assert.equal(response.status, 200);
   const body = await response.json();
-  assert.equal(body.status, 'completed');
+  // 这一轮是「工具已声明、上游只回纯文本」：探测轮同样只拿到文本，桥接无法确证
+  // 完成，因此按 incomplete 收尾（与 Case 6 同一语义）。这里断言的重点是托管工具
+  // 被跳过、没有 400，而不是终态名称。
+  assert.equal(body.status, 'incomplete');
   assert.deepEqual(received[0].tools.map((tool) => tool.function.name), ['read']);
 
   const prepared = responses.prepareResponsesRequest({

@@ -26,6 +26,26 @@
 
 ### Added
 
+- **Completion is now decided by the model, not by a phrase list.** On
+  `/v1/responses` the judge no longer reads phrasing at all: a turn that ends
+  with no tool call, either right after a tool result or with a short output,
+  triggers one probe round. The probe injects `__wb_finish` (a synthetic tool
+  the client never sees, declared with a required `summary` so the forced call
+  is never empty) and sets `tool_choice: 'required'`, so the model has to
+  choose: call a real tool (it was not finished — the turn continues) or call
+  the sentinel (it was finished — the call is swallowed and the turn ends).
+  `announcesCompletion` and `announcesNextStep` survive only as diagnostic
+  comparison fields; `awaiting_confirmation` still short-circuits ahead of
+  everything, so a question to the user is never pushed into a tool call.
+  The named tool name also has to be added to `prepared.toolNames`: the
+  arbitration drops any call whose name the client did not declare, sentinel
+  included.
+  Measured rather than assumed (`test/live/sentinel-compat.mjs`, 13 real
+  requests): WorkBuddy accepts an extra tool and accepts `required`, but
+  **rejects a named tool_choice object** with `json: cannot unmarshal object
+  into Go struct field Request.tool_choice of type string`. So the flattening
+  in `workbuddyToolChoice` is required by the upstream, and "force this exact
+  tool" is not available — only "force some call".
 - **A condition is not a conclusion.** The completion predicate matched
   `全部通过` inside 「…如果全部通过，就提交这次 Sync 收口。」, decided the turn
   was finished, and skipped the rescue the structural judge would have taken —
