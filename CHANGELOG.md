@@ -26,6 +26,105 @@
 
 ### Added
 
+- **Completion is now decided by the model, not by a phrase list.** On
+  `/v1/responses` the judge no longer reads phrasing at all: a turn that ends
+  with no tool call, either right after a tool result or with a short output,
+  triggers one probe round. The probe injects `__wb_finish` (a synthetic tool
+  the client never sees, declared with a required `summary` so the forced call
+  is never empty) and sets `tool_choice: 'required'`, so the model has to
+  choose: call a real tool (it was not finished — the turn continues) or call
+  the sentinel (it was finished — the call is swallowed and the turn ends).
+  `announcesCompletion` and `announcesNextStep` survive only as diagnostic
+  comparison fields; `awaiting_confirmation` still short-circuits ahead of
+  everything, so a question to the user is never pushed into a tool call.
+  The named tool name also has to be added to `prepared.toolNames`: the
+  arbitration drops any call whose name the client did not declare, sentinel
+  included.
+  Measured rather than assumed (`test/live/sentinel-compat.mjs`, 13 real
+  requests): WorkBuddy accepts an extra tool and accepts `required`, but
+  **rejects a named tool_choice object** with `json: cannot unmarshal object
+  into Go struct field Request.tool_choice of type string`. So the flattening
+  in `workbuddyToolChoice` is required by the upstream, and "force this exact
+  tool" is not available — only "force some call".
+- **A condition is not a conclusion.** The completion predicate matched
+  `全部通过` inside 「…如果全部通过，就提交这次 Sync 收口。」, decided the turn
+  was finished, and skipped the rescue the structural judge would have taken —
+  the client then sat idle (observed as `retryReason="completion"` with
+  `prevRole="tool"`). `announcesCompletion` now scans every match and ignores
+  those sitting in a conditional clause (`如果`/`若`/`一旦`/`假如`/`倘若`/`只要`/
+  `除非`/`待`/`等到`), for the strong and weak pattern sets alike. Genuine
+  conclusions (「任务全部完成，测试通过。」) still block the rescue.
+- **The decision no longer rests on a phrase list alone.** Widening the
+  announcement lexicon had become whack-a-mole: 66 verbs, 30 modal words and
+  11 rules, and a real 2026-11-28 Codex turn still came back
+  `no_announcement`. `/v1/responses` (the protocol codex uses) now also accepts
+  a **structural** signal — `prevRole === 'tool'` with zero tool calls in the
+  turn — as a cut, reason `turn_cut_structural`. Structure cannot be spelled
+  wrong, which is the point. The lexicon is kept as an extra signal, not as the
+  gate.
+  A forced rescue needs a way out, so this protocol pairs the structural branch
+  with two things the other two protocols deliberately do not get: the rescue
+  round sets `tool_choice: 'required'` (mapped by `workbuddyToolChoice`, with
+  `api-runtime.js` already forcing tools in its probe path), and the retry
+  instruction ends with a DONE escape hatch. A reply that is exactly `DONE` is
+  stripped before merging and counts as a genuine finish, so a turn that really
+  was over costs one extra round and zero unwanted actions.
+- **A sequencing adverb after a comma is still an announcement.** The
+  un-subjected imperative pattern only fired at a sentence boundary, so a
+  real 2026-11-28 stall was judged `no_announcement` and never rescued:
+  「拆分补丁的第一段只匹配了函数签名……我改成整段替换，……，再单独创建
+  feature-gated 的存储故障测试文件。」 — the announcement sits after a comma.
+  The rule now also matches `，再/然后/接着/最后/另外/同时/随后` + adverb + verb,
+  deliberately not bare modal words (「，就/会/将」 really can be narration).
+  A quiet-answer regression test keeps prose from being dragged in.
+- **A turn that is waiting for the user is never treated as a cut.** The
+  announcement detector now sits behind a confirmation gate
+  (`awaitsConfirmation`): a last sentence that ends in `?`/`？` or contains
+  `请确认` / `等你回复` / `是否需要` / `should I` / `would you like` short-circuits
+  with `awaiting_confirmation` instead of `turn_cut`. The gate reads
+  `lastSentence()`, which splits on sentence terminators only — splitting on
+  commas would cut `是否需要` out of
+  「发现两个方向，我先确认是否需要改动数据库，再继续。」 and silently disable the
+  gate, so a unit test locks that semantic down.
+- **A futile rescue no longer claims completion.** When a continuation round
+  ran and neither round produced a tool call, `/v1/responses` answers with
+  `status: "incomplete"` and `incomplete_details.reason: "turn_cut_exhausted"`
+  instead of `completed`. This is protocol honesty rather than a behavioural
+  lever: `dsh-llm-pi-ai` derives its stop reason from the presence of a
+  tool-call block alone (`lib/index.js:179`), so the client still ends the
+  turn — only the record stops lying about why.
+- **One redacted diagnostic line per tool-bearing request**
+  (`stallDiagnostic`, emitted through `debug`): `proto`, `finishReason`,
+  `retryReason`, `visibleBytes`, `callCount`, `prevRole`. No prompt text,
+  token counts, or credentials.
+- **Turn-cut recovery at the decision layer for `/v1/responses`.** Clients such
+  as codex and dsh treat "no tool call in this turn" as "task finished", so a
+  model that writes "接下来我会补 Sync 路由" and stops hands control back to the
+  user mid-task. The prompt-side nudge (`src/continuation-nudge.js`) had already
+  been rewritten three times without effect — a control experiment put a
+  verifiable directive in four positions (first system / mid system / trailing
+  system / appended to the trailing user) and all four were obeyed, so the
+  constraint *was* delivered and the failure is in the client's decision rule,
+  not in delivery. The bridge now re-requests on its own when a turn ends with an
+  announcement and no tool call: same account, same lease, one extra user message
+  (`继续。直接执行下一步，不要再描述计划或复述已经做过的事。`), merged back into
+  the same `response` (unique `call_id`, de-duplicated prose prefix, concatenated
+  reasoning, summed usage). The predicate is deliberately asymmetric — a false
+  "retry" costs one extra request, a false "finish" means the user never gets an
+  answer — so the completion side is loose (any completion wording in the tail or
+  the last sentence suppresses the retry) and the announcement side is strict
+  (an explicit announcement-plus-verb pattern in the last 220 characters). Gated
+  by `continuationRetry` (default on) with `WB_CONTINUATION_RETRY=0` as the
+  emergency override. Counts land in `pool.series.continuation`
+  (`cut`/`retried`/`rescued`); without `rescued/retried` there is no way to tell
+  whether the fix works.
+- **A cancel that lands during the retry round closes the second upstream
+  connection.** `resetRound()` initially left `readerDone` at `true`, so
+  `cancelReader()` returned early and the retry round's upstream request stayed
+  open until the total timeout (measured: still open after 4 s, versus 6 ms on
+  the single-round baseline). Covered by the cancel case in
+  `test/api/continuation-retry.test.mjs`.
+
 - **Per-account concurrency is configurable from the CLI and the dashboard.**
   `maxConcurrency` already existed in the schema and in the PATCH route, but
   there was no way to set it without hand-editing `pool.json`, and nothing to
@@ -44,8 +143,79 @@
   (1 → 2 → 4 … min, 30 min cap, still the fallback). The same deadline goes
   back to the client as `Retry-After` in the error response.
 
-### Fixed
+### Added
 
+- **Turn-cut recovery now covers `/v1/chat/completions` and `/v1/messages`, not just
+  `/v1/responses`.** The predicate and the retry round were previously wired into the
+  Responses runtime only, so a Chat or Anthropic client that hit "announce the next
+  step, then stop" still had the turn handed back with no way to recover. Both
+  runtimes now share `shouldContinueTurn`: same account, same lease (never
+  re-picked — that would mis-bill the pool), one extra round bounded at one retry,
+  and the same `cut`/`retried`/`rescued` counters.
+  The two runtimes cannot copy the Responses strategy, because neither encoder's
+  `finalize()` can emit text that was never streamed. So instead of suppressing the
+  second round's live deltas, **both rounds stream normally and the terminal body is
+  simply the concatenation of everything already sent** — one text pipeline, no
+  strip/merge step, no live-snapshot overwrite. The cost is that a model which
+  repeats itself appears twice; the alternative (text in the stream but missing from
+  the terminal body) is strictly worse for the client. Verified by asserting that the
+  non-streaming terminal text is byte-identical to the concatenated stream deltas, on
+  both protocols.
+  Timeout budget is a fixed `totalDeadline` re-armed against the remaining time, so
+  the retry spends what is left of the original `totalTimeoutMs` instead of getting a
+  fresh budget. The first round's reader is explicitly cancelled before the round is
+  reset (the same leak fixed earlier on Responses), and `finishGrace` is re-armed on
+  the Anthropic side — `clearTimeout` alone left the timer reference non-null and the
+  second round would hang until the idle timeout.
+  Locked by `test/api/premature-stop-repro.test.mjs` Case 4 (a two-round all-prose
+  turn must stop at 2 upstream requests — an unbounded retry would turn one
+  conversation into a request storm) and Case 5 (stream/terminal consistency).
+- **The turn-cut predicate now recognises how coding agents actually phrase a next
+  step.** The announcement table required "announcement word + action verb", but its
+  verb list held only write-side verbs (`把`/`改`/`写`/`检查`…) and its modal list
+  lacked the adverbs that sit between them. Replaying the 10 announcement-shaped
+  turns from a real codex session (`~/.codex/sessions/2026/11/26/rollout-…jsonl`,
+  34 assistant messages) against the previous predicate caught **2 of 10** — so 8 of
+  10 cuts were never recovered. Three independent gaps:
+  `启动`/`停服`/`提交`/`汇总`/`收尾` missing from the verb set (`接下来启动全新实例`,
+  `现在精确停服、提交该修正`); `继续`/`开始`/`着手` missing from the first-person modal
+  set (`我继续核对代码规模`); and no pattern at all for the subjectless imperative
+  (`再核对一次…`, `最后确认…`, `先收尾…`) that coding agents use constantly in long
+  turns. All three are covered now.
+  The wider table surfaced a **false positive that the old table hid**: `我先核对…，
+  避免把目录数量误报成功能完成。` ends on the word `完成`, so the weak completion
+  pattern fired and the turn was treated as finished. An explicit "I will now do X"
+  now outranks a weak completion word in the same tail — which is the asymmetry the
+  predicate already documents (a wrong retry costs one request; a wrong finish means
+  the user never gets an answer). The subjectless-imperative pattern is also held to
+  real sentence boundaries only (`。！？` or newline, never a comma) so that
+  `修好了，共改动 3 个文件，没有遗留问题。` and `接下来你可以在面板查看。` stay quiet.
+  Locked by `test/api/premature-stop-repro.test.mjs` Case 1b/1c (10 announcements
+  must fire, 11 narration/completion lines must not) and by the existing 11 guard
+  cases in `continuation-retry-unit.test.mjs`.
+- **A truncated tool-call envelope no longer ends the turn silently.** When the model
+  writes a DSML envelope into the content channel and the stream stops mid-invoke,
+  `snapshot()` reported `finishReason: 'length'`. The continuation predicate only
+  accepts `'stop'` (a `length` turn is not "the model had more to say"), so this —
+  the most common way a turn gets cut — was the one cut that could never be
+  recovered: the client was told `incomplete`, handed control back, and the user
+  had to type "continue" by hand. The truncation is now reported to the predicate
+  as a separate `dsmlTruncated` fact, which permits exactly one retry, while the
+  outward `length`/`incomplete` contract is unchanged — a half-written argument is
+  still not an executable call. Every other guard (retry budget, `tool_choice:
+  "none"`, completion wording, existing tool calls) still applies. Covered by a
+  unit case and an HTTP case that both fail against the previous predicate.
+- **Orphan DSML closing tags no longer reach the visible channel.** Observed live in
+  a 2026-11-26 session: 12 assistant messages ended with three literal lines
+  (`</｜｜DSML｜｜ parameter>`, `… invoke>`, `… calls>`) rendered to the user as
+  output text. The scanner only watched for `CALLS_OPEN` while in text mode, so a
+  closing tag that arrived without its opening tag matched nothing and was appended
+  verbatim to `visibleText`. `stripOrphanMarkers()` now removes closers (and their
+  trailing newline, so the user does not get three blank lines instead of three
+  garbage lines) and truncated openers from the visible stream, while the text-mode
+  tail reservation covers every marker instead of just `CALLS_OPEN`, so a marker cut
+  across two chunks is still held back until it can be classified. Covered by three
+  cases in `test/api/dsml.test.mjs`; all three fail against the previous scanner.
 - **A model whose catalogue entry simply omits `reasoning` no longer loses the
   client's `reasoning_effort`.** `reasoningDeclaration` collapsed "the upstream
   says this model cannot reason" and "the upstream said nothing about reasoning"
@@ -228,9 +398,13 @@
   **explicitly** asks to disable thinking (`reasoning.effort: "none"` on
   Responses, `reasoning_effort: "none"` on Chat, `thinking.type: "disabled"` on
   Anthropic) the proxy suppresses that reasoning text on all three protocols and
-  emits one content-free server warning per request. A request that merely omits
-  the field is not an instruction to disable thinking, so its reasoning text is
-  still returned.
+  emits one content-free server warning per request. On Chat and Responses a
+  request that merely omits the field is not an instruction to disable thinking,
+  so its reasoning text is still returned. Anthropic is different: an omitted
+  `thinking` field and `thinking.type: "disabled"` are indistinguishable there
+  (`src/protocols/anthropic.js:203` only treats `"enabled"` as on), so an omitted
+  field suppresses reasoning text as well — matching the protocol default rather
+  than returning it.
 - Thinking signatures are empty because the upstream does not provide verifiable
   signatures. Strict clients that validate them fall back to plain text rather
   than failing.

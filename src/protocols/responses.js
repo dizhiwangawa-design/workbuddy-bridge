@@ -743,14 +743,19 @@ export function completedResponseBody({
   requestedMax = false,
   actuallyLimited = false,
   canceled = false,
+  turnCutExhausted = false,
   error = null,
   store = false,
   previousResponseId = null,
   request = null,
 }) {
-  let status = error ? 'failed' : canceled
-    ? 'incomplete'
-    : finishReason === 'length' ? 'incomplete' : 'completed';
+  // 续跑徒劳（两轮都没救出工具调用）不能说 completed：客户端会把「宣布了却没做」
+  // 当成任务完成，用户再也收不到下文。
+  let status = 'completed';
+  if (error) status = 'failed';
+  else if (canceled) status = 'incomplete';
+  else if (turnCutExhausted) status = 'incomplete';
+  else if (finishReason === 'length') status = 'incomplete';
   const current = outputForResult({
     reasoning,
     content,
@@ -760,9 +765,11 @@ export function completedResponseBody({
   });
   const incomplete = canceled
     ? { reason: 'canceled' }
-    : finishReason === 'length'
-      ? { reason: requestedMax && actuallyLimited ? 'max_output_tokens' : UPSTREAM_LENGTH_LIMIT }
-      : null;
+    : turnCutExhausted
+      ? { reason: 'turn_cut_exhausted' }
+      : finishReason === 'length'
+        ? { reason: requestedMax && actuallyLimited ? 'max_output_tokens' : UPSTREAM_LENGTH_LIMIT }
+        : null;
   return baseResponse({
     id,
     model,

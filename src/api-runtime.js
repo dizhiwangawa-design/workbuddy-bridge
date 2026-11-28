@@ -24,6 +24,16 @@ import {
   continuationNudgeApplies,
   continuationNudgeMode,
 } from './continuation-nudge.js';
+// 「回合被截停」的判定与续跑工具：判定谓词、续跑指令、调用去重与 usage 合并
+// 都归它管（纯函数，网络与状态机留在本文件里）。
+import {
+  CONTINUATION_RETRY_PROMPT,
+  continuationRetryEnabled,
+  mergeToolCalls,
+  mergeUsage,
+  shouldContinueTurn,
+  stallDiagnostic,
+} from './continuation-retry.js';
 import { createSseParser, encodeSseEvent } from './sse.js';
 import { ApiError, sendApiError } from './api-errors.js';
 import { withClientKeyAttribution } from './api-attribution.js';
@@ -36,8 +46,10 @@ import {
   beginTask,
   endTask,
   loadPool,
+  markPoolDirty,
   pickAccount,
 } from './pool.js';
+import { recordContinuation } from './stats.js';
 import { createUpstreamClient } from './upstream-client.js';
 import { debug, warn } from './log.js';
 import {
@@ -132,6 +144,22 @@ function structuredRuntimeFailure(error) {
   });
 }
 
+/**
+ * 记一次「回合被截停」的计数：cut（判定为截停）/ retried（真的又发了一轮）/
+ * rescued（续跑真的拿到了工具调用）。
+ *
+ * 与 api-responses.js 同一套三个数：没有 rescued/retried 这个比值，就无从判断
+ * 续跑到底救了谁。计数失败绝不能影响请求本身，所以整段吞掉异常。
+ */
+function countContinuation(poolLoader, delta) {
+  try {
+    recordContinuation(poolLoader(), delta);
+    markPoolDirty();
+  } catch (error) {
+    debug(`continuation counter failed: ${error.message}`);
+  }
+}
+
 function sendJson(res, status, body, headers = {}) {
   if (res.headersSent || res.writableEnded) return;
   res.writeHead(status, {
@@ -192,6 +220,45 @@ function usageFromChunk(chunk, usage) {
     reasoningTokens: Math.max(0, Number(reasoning) || 0),
     cacheReadTokens: Math.max(0, Number(cacheRead) || 0),
     cacheWriteTokens: Math.max(0, Number(cacheWrite) || 0),
+  };
+}
+
+/**
+ * 把内部驼峰 usage 抹成 mergeUsage 认识的蛇形键。
+ *
+ * mergeUsage 的签名是固定的纯函数（用 `prompt_tokens` 等 OpenAI 口径），而本文件
+ * 一路用 `inputTokens`/`outputTokens`。转换只放在调用点，不动它的签名。
+ */
+function anthropicUsageForMerge(usage) {
+  return {
+    prompt_tokens: Number(usage?.inputTokens) || 0,
+    completion_tokens: Number(usage?.outputTokens) || 0,
+    reasoning_tokens: Number(usage?.reasoningTokens) || 0,
+    cached_tokens: Number(usage?.cacheReadTokens) || 0,
+  };
+}
+
+/**
+ * 合并续跑两轮的 usage 再转回内部驼峰形状。
+ *
+ * 输入侧取两轮较大值、输出侧相加，口径由 mergeUsage 决定（见它的注释）：第二轮
+ * 把全部上下文重发了一遍，把两次输入相加会凭空占掉一倍上下文窗口。缓存写入
+ * 同样是输入侧的一部分，同口径取较大值。
+ */
+function mergeAnthropicUsage(first, second) {
+  const merged = mergeUsage(
+    anthropicUsageForMerge(first),
+    anthropicUsageForMerge(second),
+  );
+  return {
+    inputTokens: merged.prompt_tokens,
+    outputTokens: merged.completion_tokens,
+    reasoningTokens: merged.reasoning_tokens,
+    cacheReadTokens: merged.cached_tokens,
+    cacheWriteTokens: Math.max(
+      Number(first?.cacheWriteTokens) || 0,
+      Number(second?.cacheWriteTokens) || 0,
+    ),
   };
 }
 
@@ -366,7 +433,9 @@ export function createAnthropicRuntime({
     interruptSignal = null,
   }) {
     const requestId = `msg_${randomUUID()}`;
-    const inputEstimate = estimateAnthropicInputTokens(body);
+    // body 是 normalizeBody 的返回值，同时挂着 outbound body 与 requestBody 两份请求体；
+    // 整个信封序列化会把同一份请求体算两遍，估算值虚高。只估真正发出去的那一份。
+    const inputEstimate = estimateAnthropicInputTokens(body.body);
     const controller = new AbortController();
     let reader = null;
     let readerDone = false;
@@ -391,6 +460,8 @@ export function createAnthropicRuntime({
     let scanner;
     let encoder;
     let usage = { inputTokens: inputEstimate, outputTokens: 0 };
+    // 已经续跑过的次数。上限由 shouldContinueTurn 的 maxRetries 管，这里只记次数。
+    let continuationCount = 0;
     let warnedThinkingWhileDisabled = false;
     // 首个「可见」增量的时刻（正文或推理，非空）。decode 窗口从这里算起，
     // 与 dsh 的 t_firstToken 同口径；工具调用本身也算可见内容。
@@ -398,7 +469,8 @@ export function createAnthropicRuntime({
     const markVisible = () => { if (!firstVisibleAt) firstVisibleAt = now(); };
     // 推理通道单独一把扫描器：模型常把工具调用写进思考里，那条通道以前不过扫描器，
     // 于是原始标记既泄漏给客户端，又少执行一次本该发生的调用。
-    const reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+    // 续跑的第二轮会整把重建（见 resetResponseRound），所以是 let。
+    let reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
     let finishReason = null;
     let sawDone = false;
     let leaseResult = {
@@ -532,12 +604,19 @@ export function createAnthropicRuntime({
       firstByteTimer.unref?.();
     }
 
+    // 整个请求的总预算到期时刻。续跑复用它，**不是**给第二轮一份新预算：
+    // 一次客户端请求只有一个 totalTimeoutMs（handoff §4.2）。
+    let totalDeadline = 0;
+
     function armTotal() {
       if (!config.totalTimeoutMs) return;
+      clearTimeout(totalTimer);
+      totalTimer = null;
+      totalDeadline ||= now() + config.totalTimeoutMs;
       totalTimer = setTimeout(() => terminate(
         'total',
         new TimeoutFailure('total', 'upstream request exceeded the total timeout'),
-      ), config.totalTimeoutMs);
+      ), Math.max(0, totalDeadline - now()));
       totalTimer.unref?.();
     }
 
@@ -727,56 +806,14 @@ export function createAnthropicRuntime({
       });
     }
 
-    function applyReasoningEffort(credentials) {
-      const declaration = reasoningCatalogue?.getDeclaration({
-        accountId: account,
-        credentials,
-        model: body.normalized.model || body.requestBody.model,
-      }) || null;
-      const applied = applyEffortToBody(
-        body.body,
-        body.normalized.requestedEffort,
-        declaration,
-      );
-      // 实际转发值：客户端回显与排查都读它，而不是读请求里的原始值。
-      body.forwardedEffort = applied.forwardedEffort;
-      body.reasoningSuppressed = applied.suppressed;
-    }
-
-    try {
-      structured = createStructuredToolAssembler({
-        maxBytes: structuredToolArgumentLimit(
-          config.dsmlMaxBufferBytes,
-          hardBytes || HARD_WRITE_BYTES,
-        ),
-      });
-      scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
-      let credentials = readCredentials(account, { now: now() });
-      if (!credentials?.ok) {
-        throw new RuntimeFailure('WorkBuddy account has no usable credentials', {
-          status: 401,
-          type: 'authentication_error',
-          code: 'AUTH_REQUIRED',
-          retryable: true,
-        });
-      }
-      if (credentials.needsRefresh) credentials = await refreshCredentials(credentials);
-      applyReasoningEffort(credentials);
-
-      armTotal();
-      armFirstByte();
-      let response = await requestUpstream(credentials);
-      if (response.status === 401 && credentials.refreshToken) {
-        credentials = await refreshCredentials(credentials);
-        applyReasoningEffort(credentials);
-        response = await requestUpstream(credentials);
-      }
-      if (!response.ok) {
-        const detail = await upstreamErrorDetail(response);
-        throw withResetHint(upstreamError(response.status, detail), response.headers, detail);
-      }
+    /**
+     * 发一轮上游请求并把它读完。
+     *
+     * 第一轮与续跑的第二轮都走这里：读流到 [DONE]、清首字节计时、刷新 idle。
+     * 续跑复用它是刻意的——第二轮的读法必须与第一轮逐字相同，复制一份迟早走偏。
+     */
+    async function consumeResponse(response) {
       if (!response.body) throw new RuntimeFailure('upstream response has no body');
-
       reader = response.body.getReader();
       resetIdle();
       const parser = createSseParser();
@@ -786,14 +823,66 @@ export function createAnthropicRuntime({
         if (read.done) {
           readerDone = true;
           cleanEof = true;
-        if (!cancelKind) processSseEvents(parser.finished());
+          if (!cancelKind) processSseEvents(parser.finished());
           break;
         }
-      if (cancelKind) break;
+        if (cancelKind) break;
         clearTimeout(firstByteTimer);
         resetIdle();
         processSseEvents(parser.feed(read.value));
       }
+      return cleanEof;
+    }
+
+    /**
+     * 把「本轮解析状态」重置成一轮全新的上游响应。
+     *
+     * 只重置解析状态。正文/推理缓存与 encoder **绝对不重置**：
+     *   - 正文已经逐字流给客户端了，缓存一清，终态就比流少一截（流与终态不一致
+     *     是比重复更贵的问题，见本文件续跑处的注释）；
+     *   - encoder 已经发过 message_start，重建会发出第二个开始帧，协议违规。
+     * 同理不动 downstreamStarted / responseEnded / cancelKind / writer / 租约。
+     */
+    function resetResponseRound() {
+      // 丢弃旧 reader 之前必须真的把它关掉：consumeResponse 在 [DONE] 处退出时
+      // **不设** readerDone，finally 里只看**当前** reader——引用一置空，第一轮的
+      // 上游 socket 就再没有代码能关（Responses 上踩过：CHANGELOG「续跑泄漏第一轮
+      // 上游连接」）。cancel 的 promise 收进 pendingWrites，finally 里一并等待。
+      if (reader && !readerDone) {
+        const stale = reader;
+        pendingWrites.push(
+          Promise.resolve(stale.cancel('continuation round finished')).catch(() => {}),
+        );
+      }
+      structured = createStructuredToolAssembler({
+        maxBytes: structuredToolArgumentLimit(
+          config.dsmlMaxBufferBytes,
+          hardBytes || HARD_WRITE_BYTES,
+        ),
+      });
+      scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+      reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+      dsmlCalls = [];
+      finishReason = null;
+      sawDone = false;
+      // 只 clearTimeout 而不置 null，会让下一轮的 armFinishGrace 以为 grace 还在
+      // 武装，于是**永不武装**（Responses 上踩过：CHANGELOG「续跑第二轮不武装
+      // finishGrace」）。
+      clearTimeout(graceTimer);
+      graceTimer = null;
+      // 旧 reader 已经读完；这一轮会新建一个，所以必须回到「未读完」，否则
+      // terminate/finally 会因为 readerDone 提前返回，取消时上游请求悬挂不关。
+      reader = null;
+      readerDone = false;
+    }
+
+    /**
+     * 收尾「一轮」上游响应：取消判定 → 超时判定 → 扫描器收尾 → 工具调用仲裁。
+     *
+     * 抽成函数是为了让第二轮的收尾与第一轮**完全相同**：第二轮同样可能中途被
+     * 客户端断开、同样有扫描器缓冲尾巴要补发、同样要走仲裁。
+     */
+    async function settleResponseRound() {
       if (cancelKind) {
         ensureStarted({ allowCanceled: true });
         const outputTokens = conservativeTokenEstimate(visibleText.value());
@@ -847,11 +936,14 @@ export function createAnthropicRuntime({
           meta: { model: body.requestBody.model, usage: {} },
         };
         return {
-          ok: false,
-          started: true,
           canceled: true,
-          kind: cancelKind,
-          persistence: persisted,
+          result: {
+            ok: false,
+            started: true,
+            canceled: true,
+            kind: cancelKind,
+            persistence: persisted,
+          },
         };
       }
 
@@ -909,15 +1001,139 @@ export function createAnthropicRuntime({
         allowedToolNames: body.normalized.toolNames,
       });
       if (arbitration.warning) warn(`duplicate tool formats: ${JSON.stringify(arbitration.warning)}`);
+      return { canceled: false, arbitration };
+    }
+
+    function applyReasoningEffort(credentials) {
+      const declaration = reasoningCatalogue?.getDeclaration({
+        accountId: account,
+        credentials,
+        model: body.normalized.model || body.requestBody.model,
+      }) || null;
+      const applied = applyEffortToBody(
+        body.body,
+        body.normalized.requestedEffort,
+        declaration,
+      );
+      // 实际转发值：客户端回显与排查都读它，而不是读请求里的原始值。
+      body.forwardedEffort = applied.forwardedEffort;
+      body.reasoningSuppressed = applied.suppressed;
+    }
+
+    try {
+      structured = createStructuredToolAssembler({
+        maxBytes: structuredToolArgumentLimit(
+          config.dsmlMaxBufferBytes,
+          hardBytes || HARD_WRITE_BYTES,
+        ),
+      });
+      scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+      let credentials = readCredentials(account, { now: now() });
+      if (!credentials?.ok) {
+        throw new RuntimeFailure('WorkBuddy account has no usable credentials', {
+          status: 401,
+          type: 'authentication_error',
+          code: 'AUTH_REQUIRED',
+          retryable: true,
+        });
+      }
+      if (credentials.needsRefresh) credentials = await refreshCredentials(credentials);
+      applyReasoningEffort(credentials);
+
+      armTotal();
+      armFirstByte();
+      let response = await requestUpstream(credentials);
+      if (response.status === 401 && credentials.refreshToken) {
+        credentials = await refreshCredentials(credentials);
+        applyReasoningEffort(credentials);
+        response = await requestUpstream(credentials);
+      }
+      if (!response.ok) {
+        const detail = await upstreamErrorDetail(response);
+        throw withResetHint(upstreamError(response.status, detail), response.headers, detail);
+      }
+      await consumeResponse(response);
+
+      const round = await settleResponseRound();
+      if (round.canceled) return round.result;
+      let calls = round.arbitration.calls;
       ensureStarted();
+
+      // ---------------------------------------------------------------- 截停续跑
+      //
+      // 到这里 finish_reason / 正文 / 工具调用都齐了。模型只宣布了下一步却没发工具
+      // 调用时，客户端会把这一轮当作任务结束；判定层级能做的补救就是**再要一轮**。
+      // 判定刻意保守（见 continuation-retry.js）：误续只多一轮，误判不续用户就永远
+      // 收不到最终答复。
+      const continuation = shouldContinueTurn({
+        enabled: continuationRetryEnabled(config),
+        finishReason,
+        toolsDeclared: body.normalized.tools.length > 0,
+        toolChoice: body.normalized.toolChoice || 'auto',
+        callCount: calls.length,
+        content: visibleText.value(),
+        retries: continuationCount,
+        maxRetries: 1,
+      });
+      if (body.normalized.tools.length > 0) {
+        debug(stallDiagnostic({
+          proto: 'anthropic',
+          finishReason,
+          retryReason: continuation.reason,
+          visibleBytes: Buffer.byteLength(visibleText.value()),
+          callCount: calls.length,
+          prevRole: body.body?.messages?.at(-1)?.role ?? null,
+        }));
+      }
+      if (continuation.retry) {
+        continuationCount += 1;
+        countContinuation(poolLoader, { cut: 1 });
+        debug(`Anthropic ${requestId} turn cut after "${visibleText.value().slice(-80)}"; retrying`);
+        const firstCalls = calls;
+        const firstUsage = { ...usage };
+        resetResponseRound();
+        // usage 已备份，第二轮从零记账，收尾再用 mergeUsage 合并（输入侧取较大值、
+        // 输出侧相加）。不重置会让第二轮缺的字段回填成第一轮的数，一相加就多账。
+        usage = { inputTokens: 0, outputTokens: 0 };
+        body.body.messages ??= [];
+        body.body.messages.push({ role: 'user', content: CONTINUATION_RETRY_PROMPT });
+        countContinuation(poolLoader, { retried: 1 });
+        // 同一账号、同一租约：**绝不重新 pick**（那会让号池算错账）。续跑花的是同一份
+        // totalTimeoutMs 预算里剩下的时间——armTotal 的截止时刻只取一次。
+        armFirstByte();
+        armTotal();
+        let secondResponse = await requestUpstream(credentials);
+        // 与第一轮同口径：令牌过期就刷新**同一个账号**再发一次，绝不重新 pick。
+        if (secondResponse.status === 401 && credentials.refreshToken) {
+          credentials = await refreshCredentials(credentials);
+          applyReasoningEffort(credentials);
+          secondResponse = await requestUpstream(credentials);
+        }
+        if (!secondResponse.ok) {
+          const detail = await upstreamErrorDetail(secondResponse);
+          throw withResetHint(
+            upstreamError(secondResponse.status, detail),
+            secondResponse.headers,
+            detail,
+          );
+        }
+        await consumeResponse(secondResponse);
+        const second = await settleResponseRound();
+        if (second.canceled) return second.result;
+        // 第一轮的调用一条都不能丢：第二轮没拿到调用时，它仍是本回合的结果。
+        calls = mergeToolCalls(firstCalls, second.arbitration.calls, { requestId });
+        if (second.arbitration.calls.length) countContinuation(poolLoader, { rescued: 1 });
+        usage = mergeAnthropicUsage(firstUsage, usage);
+      }
+
 
       const outputTokens = usage.outputTokens
         || conservativeTokenEstimate({
           text: visibleText.value(),
-          tools: arbitration.calls.map((call) => call.input),
+          tools: calls.map((call) => call.input),
         });
       const reasoningTokens = Math.max(0, Number(usage.reasoningTokens) || 0);
-      const stopReason = mapStopReason(finishReason, arbitration.calls.length > 0);
+      const stopReason = mapStopReason(finishReason, calls.length > 0);
       const responseBody = {
         id: requestId,
         type: 'message',
@@ -951,7 +1167,7 @@ export function createAnthropicRuntime({
       if (visibleText.value()) {
         responseBody.content.push({ type: 'text', text: visibleText.value() });
       }
-      for (const call of arbitration.calls) {
+      for (const call of calls) {
         responseBody.content.push({
           type: 'tool_use',
           id: call.id,
@@ -961,7 +1177,7 @@ export function createAnthropicRuntime({
       }
       if (stream) {
         write(encoder.finalize({
-          calls: arbitration.calls,
+          calls,
           finishReason,
           outputTokens: Math.max(0, outputTokens),
           reasoningTokens,
@@ -1407,6 +1623,35 @@ function openAIUsage(source, fallbackInput = 0, fallbackOutput = 0) {
   };
 }
 
+/** 把 OpenAI 口径 usage（含嵌套明细）抹平成 mergeUsage 认识的键。 */
+function openAIUsageForMerge(usage) {
+  return {
+    prompt_tokens: Number(usage?.prompt_tokens) || 0,
+    completion_tokens: Number(usage?.completion_tokens) || 0,
+    reasoning_tokens: Number(usage?.completion_tokens_details?.reasoning_tokens) || 0,
+    cached_tokens: Number(usage?.prompt_tokens_details?.cached_tokens) || 0,
+  };
+}
+
+/** 合并续跑两轮的 Chat usage，产出与 openAIUsage 同形状的对象。 */
+function mergeOpenAIUsage(first, second) {
+  const merged = mergeUsage(
+    openAIUsageForMerge(first),
+    openAIUsageForMerge(second),
+  );
+  return {
+    prompt_tokens: merged.prompt_tokens,
+    completion_tokens: merged.completion_tokens,
+    total_tokens: merged.prompt_tokens + merged.completion_tokens,
+    ...(merged.reasoning_tokens > 0
+      ? { completion_tokens_details: { reasoning_tokens: merged.reasoning_tokens } }
+      : {}),
+    ...(merged.cached_tokens > 0
+      ? { prompt_tokens_details: { cached_tokens: merged.cached_tokens } }
+      : {}),
+  };
+}
+
 export function createOpenAIRuntime({
   upstreamClient = createUpstreamClient(),
   reasoningCatalogue = null,
@@ -1459,13 +1704,18 @@ export function createOpenAIRuntime({
       ),
     });
     let dsmlCalls = [];
+    // 已经续跑过的次数。上限由 shouldContinueTurn 的 maxRetries 管，这里只记次数。
+    let continuationCount = 0;
+    // 正文/推理/拒答缓存与 encoder 跨轮保留：正文已经流出去了，清掉会让终态比流
+    // 少一截；encoder 已经发过 role 帧，重建会发出第二个开始帧（协议违规）。
     const visibleText = createRuntimeTextCache({ hardBytes });
     const reasoningText = createRuntimeTextCache({ hardBytes });
     const refusalText = createRuntimeTextCache({ hardBytes });
-    const scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+    // 续跑的第二轮会整把重建（见 resetChatRound），所以是 let。
+    let scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
     // 推理通道单独一把扫描器：模型常把工具调用写进思考里，那条通道以前不过扫描器，
     // 于是原始标记既泄漏给用户，又少执行一次本该发生的调用。
-    const reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+    let reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
     const writer = body.stream
       ? createHttpEventWriter(res, {
           protocol: 'openai',
@@ -1611,6 +1861,10 @@ export function createOpenAIRuntime({
     }
 
     function armFirstByte() {
+      // 续跑时按「新一轮」重新武装：上一轮的首字节计时早就清掉了，不清也一样，
+      // 但清掉才能保证两轮之间的 setTimeout 不会堆积。
+      clearTimeout(firstByteTimer);
+      firstByteTimer = null;
       if (!config.firstByteTimeoutMs) return;
       firstByteTimer = setTimeout(() => terminate(
         'first_byte',
@@ -1619,12 +1873,19 @@ export function createOpenAIRuntime({
       firstByteTimer.unref?.();
     }
 
+    // 整个请求的总预算到期时刻。续跑复用它，**不是**给第二轮一份新预算：
+    // 一次客户端请求只有一个 totalTimeoutMs（handoff §4.2）。
+    let totalDeadline = 0;
+
     function armTotal() {
       if (!config.totalTimeoutMs) return;
+      clearTimeout(totalTimer);
+      totalTimer = null;
+      totalDeadline ||= now() + config.totalTimeoutMs;
       totalTimer = setTimeout(() => terminate(
         'total',
         new TimeoutFailure('total', 'upstream request exceeded the total timeout'),
-      ), config.totalTimeoutMs);
+      ), Math.max(0, totalDeadline - now()));
       totalTimer.unref?.();
     }
 
@@ -1722,20 +1983,11 @@ export function createOpenAIRuntime({
       if (typeof payload.refusal === 'string') {
         appendRuntimeText(refusalText, payload.refusal);
       }
+      // 上游这条路径是「一次性返回完整 JSON 文档」，工具调用没有增量可言：
+      // 统一交给装配器收下，由 finalize 按仲裁结果发一次。
+      // 在这里再 emit 一次 toolDelta 会让同一条调用拿到两个 index（toolIndex 自增），
+      // 客户端会执行两次；顺带也避免了在此裸 JSON.parse（参数被截断时抛错泄给客户端）。
       if (Array.isArray(payload.tool_calls)) pushStructured(payload.tool_calls);
-      if (
-        body.stream
-        && Array.isArray(choice.message?.tool_calls)
-      ) {
-        ensureStreamStarted();
-        if (!encoder || cancelKind) return;
-        emit(encoder.toolDelta(choice.message.tool_calls.map((call, index) => ({
-          id: call.id,
-          name: call.function?.name,
-          input: JSON.parse(call.function?.arguments || '{}'),
-          index,
-        }))));
-      }
       if (payload.content !== undefined) {
         ensureStreamStarted();
         if (body.stream && (!encoder || cancelKind)) return;
@@ -1773,111 +2025,109 @@ export function createOpenAIRuntime({
       }
     }
 
-    async function requestUpstream(credentials) {
-      return upstreamClient.chat({
-        accountId: account,
-        credentials,
-        model: body.model,
-        body: body.body,
-        sanitize: config.channelSanitize,
-        signal: controller.signal,
-      });
-    }
-
-    req.once('aborted', onAborted);
-    res.on('close', onClientDisconnect);
-    interruptSignal?.addEventListener('abort', onInterrupt, { once: true });
-
-    try {
-      let credentials = readCredentials(account, { now: now() });
-      if (!credentials?.ok) {
-        throw new RuntimeFailure('WorkBuddy account has no usable credentials', {
-          status: 401,
-          type: 'authentication_error',
-          code: 'AUTH_REQUIRED',
-          retryable: true,
-        });
-      }
-      if (credentials.needsRefresh) credentials = await refreshCredentials(credentials);
-      const applyChatEffort = () => {
-        const declaration = reasoningCatalogue?.getDeclaration({
-          accountId: account,
-          credentials,
-          model: body.model,
-        }) || null;
-        const applied = applyEffortToBody(body.body, body.requestedEffort, declaration);
-        body.forwardedEffort = applied.forwardedEffort;
-        // 客户端**显式**要求 none，上游却仍返回 reasoning_content（CHANGELOG 的
-        // 已知限制）——此时正文不该透给客户端，与 Anthropic 路径对齐。
-        // 只认显式意图：没声明档位（source: 'default'）不是「要求关闭思考」，
-        // 那种情况照常透出推理，否则会静默砍掉既有功能。
-        body.reasoningSuppressed = applied.suppressed;
-      };
-      applyChatEffort();
-
-      armTotal();
-      armFirstByte();
-      let response = await requestUpstream(credentials);
-      if (response.status === 401 && credentials.refreshToken) {
-        credentials = await refreshCredentials(credentials);
-        // 换号后目录可能完全不同（另一个账号的模型声明），档位必须按新目录重解析。
-        applyChatEffort();
-        response = await requestUpstream(credentials);
-      }
-      if (!response.ok) {
-        const detail = await upstreamErrorDetail(response);
-        throw withResetHint(upstreamError(response.status, detail), response.headers, detail);
-      }
-
-      const contentType = String(response.headers.get('content-type') || '');
+    /**
+     * 发一轮上游请求并把它读完：SSE 流与一次性 JSON 两条分支都在这里。
+     *
+     * 第一轮与续跑的第二轮都走它——第二轮的读法必须与第一轮逐字相同。
+     */
+    async function consumeUpstream(upstream) {
+      const contentType = String(upstream.headers.get('content-type') || '');
       if (!contentType.includes('text/event-stream')) {
         clearTimeout(firstByteTimer);
         let payload;
         try {
-          payload = await response.json();
+          payload = await upstream.json();
         } catch {
           throw new RuntimeFailure('upstream returned a non-JSON completion', {
             code: 'UPSTREAM_PROTOCOL_ERROR',
           });
         }
         processDocument(payload);
-      } else {
-        if (!response.body) throw new RuntimeFailure('upstream response has no body');
-        reader = response.body.getReader();
+        return;
+      }
+      if (!upstream.body) throw new RuntimeFailure('upstream response has no body');
+      reader = upstream.body.getReader();
+      resetIdle();
+      const parser = createSseParser();
+      while (!sawDone) {
+        const read = await reader.read();
+        if (read.done) {
+          readerDone = true;
+          if (!cancelKind) {
+            for (const event of parser.finished()) processDocument(event.data);
+          }
+          break;
+        }
+        if (cancelKind) break;
+        clearTimeout(firstByteTimer);
         resetIdle();
-        const parser = createSseParser();
-        while (!sawDone) {
-          const read = await reader.read();
-          if (read.done) {
-            readerDone = true;
-            if (!cancelKind) {
-              for (const event of parser.finished()) processDocument(event.data);
-            }
-            break;
+        for (const event of parser.feed(read.value)) {
+          if (event.data === '[DONE]') {
+            sawDone = true;
+            continue;
           }
-          if (cancelKind) break;
-          clearTimeout(firstByteTimer);
-          resetIdle();
-          for (const event of parser.feed(read.value)) {
-            if (event.data === '[DONE]') {
-              sawDone = true;
-              continue;
+          let document = event.data;
+          if (typeof document === 'string') {
+            try {
+              document = JSON.parse(document);
+            } catch {
+              throw new RuntimeFailure('upstream returned malformed OpenAI SSE JSON', {
+                code: 'UPSTREAM_PROTOCOL_ERROR',
+              });
             }
-            let document = event.data;
-            if (typeof document === 'string') {
-              try {
-                document = JSON.parse(document);
-              } catch {
-                throw new RuntimeFailure('upstream returned malformed OpenAI SSE JSON', {
-                  code: 'UPSTREAM_PROTOCOL_ERROR',
-                });
-              }
-            }
-            processDocument(document);
           }
+          processDocument(document);
         }
       }
+    }
 
+    /**
+     * 把「本轮解析状态」重置成一轮全新的上游响应。
+     *
+     * 只重置解析状态。正文/推理/拒答缓存与 encoder **绝对不重置**：正文已经逐字
+     * 流给客户端，清缓存会让终态比流少一截；encoder 已经发过 role 帧，重建会发出
+     * 第二个开始帧（协议违规）。downstreamStarted / responseEnded / cancelKind /
+     * writer / 租约一概不动。本路径没有 finish grace 计时器（只有 Anthropic 与
+     * Responses 有），所以这里没有「clearTimeout 之后忘置 null」那个坑。
+     *
+     * 丢弃旧 reader 之前必须真的把它关掉：consumeUpstream 在 [DONE] 处退出时
+     * **不设** readerDone，finally 里只看**当前** reader——引用一置空，第一轮的上游
+     * socket 就再没有代码能关（Responses 上踩过：CHANGELOG「续跑泄漏第一轮上游
+     * 连接」）。cancel 的 promise 收进 pendingWrites，finally 里一并等待。
+     */
+    function resetChatRound() {
+      if (reader && !readerDone) {
+        const stale = reader;
+        pendingWrites.push(
+          Promise.resolve(stale.cancel('continuation round finished')).catch(() => {}),
+        );
+      }
+      structured = createStructuredToolAssembler({
+        maxBytes: structuredToolArgumentLimit(
+          config.dsmlMaxBufferBytes,
+          hardBytes || HARD_WRITE_BYTES,
+        ),
+      });
+      scanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+      reasoningScanner = createDsmlScanner({ maxBufferBytes: config.dsmlMaxBufferBytes });
+      dsmlCalls = [];
+      finishReason = null;
+      sawDone = false;
+      // 上游用量按轮记账：不置空会让第二轮缺的字段回填成第一轮的数，合并就多账。
+      upstreamUsage = null;
+      // 旧 reader 已经读完；这一轮会新建一个，所以必须回到「未读完」，否则
+      // terminate/finally 会因为 readerDone 提前返回，取消时上游请求悬挂不关。
+      reader = null;
+      readerDone = false;
+    }
+
+    /**
+     * 收尾「一轮」上游响应：扫描器收尾 → 取消判定 → 超时/截断判定 → 调用仲裁。
+     *
+     * 抽成函数是为了让第二轮的收尾与第一轮**完全相同**：第二轮同样可能中途被
+     * 客户端断开、同样有扫描器缓冲尾巴要补发、同样要走仲裁。
+     */
+    async function settleChatRound() {
       const scannedEnd = scanner.finish();
       if (scannedEnd.error) scannerError(scannedEnd.error);
       dsmlCalls.push(...scannedEnd.calls);
@@ -1953,11 +2203,14 @@ export function createOpenAIRuntime({
           meta: { model: body.model, usage: {} },
         };
         return {
-          ok: false,
-          started: true,
           canceled: true,
-          kind: cancelReason || cancelKind,
-          persistence: persisted,
+          result: {
+            ok: false,
+            started: true,
+            canceled: true,
+            kind: cancelReason || cancelKind,
+            persistence: persisted,
+          },
         };
       }
       if (timeoutKind) {
@@ -1994,13 +2247,158 @@ export function createOpenAIRuntime({
       if (arbitration.warning) {
         warn(`duplicate tool formats: ${JSON.stringify(arbitration.warning)}`);
       }
+      return { canceled: false, arbitration };
+    }
 
-      const usage = openAIUsage(
+
+    async function requestUpstream(credentials) {
+      return upstreamClient.chat({
+        accountId: account,
+        credentials,
+        model: body.model,
+        body: body.body,
+        sanitize: config.channelSanitize,
+        signal: controller.signal,
+      });
+    }
+
+    req.once('aborted', onAborted);
+    res.on('close', onClientDisconnect);
+    interruptSignal?.addEventListener('abort', onInterrupt, { once: true });
+
+    try {
+      let credentials = readCredentials(account, { now: now() });
+      if (!credentials?.ok) {
+        throw new RuntimeFailure('WorkBuddy account has no usable credentials', {
+          status: 401,
+          type: 'authentication_error',
+          code: 'AUTH_REQUIRED',
+          retryable: true,
+        });
+      }
+      if (credentials.needsRefresh) credentials = await refreshCredentials(credentials);
+      const applyChatEffort = () => {
+        const declaration = reasoningCatalogue?.getDeclaration({
+          accountId: account,
+          credentials,
+          model: body.model,
+        }) || null;
+        const applied = applyEffortToBody(body.body, body.requestedEffort, declaration);
+        body.forwardedEffort = applied.forwardedEffort;
+        // 客户端**显式**要求 none，上游却仍返回 reasoning_content（CHANGELOG 的
+        // 已知限制）——此时正文不该透给客户端，与 Anthropic 路径对齐。
+        // 只认显式意图：没声明档位（source: 'default'）不是「要求关闭思考」，
+        // 那种情况照常透出推理，否则会静默砍掉既有功能。
+        body.reasoningSuppressed = applied.suppressed;
+      };
+      applyChatEffort();
+
+      armTotal();
+      armFirstByte();
+      let response = await requestUpstream(credentials);
+      if (response.status === 401 && credentials.refreshToken) {
+        credentials = await refreshCredentials(credentials);
+        // 换号后目录可能完全不同（另一个账号的模型声明），档位必须按新目录重解析。
+        applyChatEffort();
+        response = await requestUpstream(credentials);
+      }
+      if (!response.ok) {
+        const detail = await upstreamErrorDetail(response);
+        throw withResetHint(upstreamError(response.status, detail), response.headers, detail);
+      }
+
+      await consumeUpstream(response);
+
+      const round = await settleChatRound();
+      if (round.canceled) return round.result;
+      let calls = round.arbitration.calls;
+
+      // ---------------------------------------------------------------- 截停续跑
+      //
+      // 到这里 finish_reason / 正文 / 工具调用都齐了。模型只宣布了下一步却没发工具
+      // 调用时，客户端会把这一轮当作任务结束；判定层级能做的补救就是**再要一轮**。
+      // 判定刻意保守（见 continuation-retry.js）：误续只多一轮，误判不续用户就永远
+      // 收不到最终答复。
+      const continuation = shouldContinueTurn({
+        enabled: continuationRetryEnabled(config),
+        finishReason,
+        toolsDeclared: body.toolsDeclared,
+        toolChoice: body.toolChoice,
+        callCount: calls.length,
+        content: visibleText.value(),
+        retries: continuationCount,
+        maxRetries: 1,
+      });
+      if (body.toolsDeclared) {
+        debug(stallDiagnostic({
+          proto: 'openai_chat',
+          finishReason,
+          retryReason: continuation.reason,
+          visibleBytes: Buffer.byteLength(visibleText.value()),
+          callCount: calls.length,
+          prevRole: body.body?.messages?.at(-1)?.role ?? null,
+        }));
+      }
+      let mergedUsage = null;
+      if (continuation.retry) {
+        continuationCount += 1;
+        countContinuation(poolLoader, { cut: 1 });
+        debug(`Chat ${chatResponseId} turn cut after "${visibleText.value().slice(-80)}"; retrying`);
+        const firstCalls = calls;
+        // 第一轮的正文长度先记下来：两轮的输出估算口径以它为界。
+        const firstTextLength = visibleText.value().length;
+        const firstUsage = openAIUsage(upstreamUsage, inputEstimate, conservativeTokenEstimate({
+          text: visibleText.value(),
+          tools: firstCalls.map((call) => call.input),
+        }));
+        resetChatRound();
+        body.body.messages ??= [];
+        body.body.messages.push({ role: 'user', content: CONTINUATION_RETRY_PROMPT });
+        countContinuation(poolLoader, { retried: 1 });
+        // 同一账号、同一租约：**绝不重新 pick**（那会让号池算错账）。续跑花的是同一份
+        // totalTimeoutMs 预算里剩下的时间——armTotal 的截止时刻只取一次。
+        armFirstByte();
+        armTotal();
+        let secondResponse = await requestUpstream(credentials);
+        // 与第一轮同口径：令牌过期就刷新**同一个账号**再发一次，绝不重新 pick。
+        if (secondResponse.status === 401 && credentials.refreshToken) {
+          credentials = await refreshCredentials(credentials);
+          // 换令牌后目录可能不同，档位按新目录重解析（同第一轮）。
+          applyChatEffort();
+          secondResponse = await requestUpstream(credentials);
+        }
+        if (!secondResponse.ok) {
+          const detail = await upstreamErrorDetail(secondResponse);
+          throw withResetHint(
+            upstreamError(secondResponse.status, detail),
+            secondResponse.headers,
+            detail,
+          );
+        }
+        await consumeUpstream(secondResponse);
+        const second = await settleChatRound();
+        if (second.canceled) return second.result;
+        // 第一轮的调用一条都不能丢：第二轮没拿到调用时，它仍是本回合的结果。
+        calls = mergeToolCalls(firstCalls, second.arbitration.calls, {
+          requestId: upstreamId || chatResponseId,
+        });
+        if (second.arbitration.calls.length) countContinuation(poolLoader, { rescued: 1 });
+        // 第二轮只按它自己新增的正文估输出：visibleText 是两轮的累积，整段拿去估
+        // 会把第一轮的输出再数一遍。
+        const secondUsage = openAIUsage(upstreamUsage, inputEstimate, conservativeTokenEstimate({
+          text: visibleText.value().slice(firstTextLength),
+          tools: second.arbitration.calls.map((call) => call.input),
+        }));
+        mergedUsage = mergeOpenAIUsage(firstUsage, secondUsage);
+      }
+
+
+      const usage = mergedUsage || openAIUsage(
         upstreamUsage,
         inputEstimate,
         conservativeTokenEstimate({
           text: visibleText.value(),
-          tools: arbitration.calls.map((call) => call.input),
+          tools: calls.map((call) => call.input),
         }),
       );
       const responseBody = toOpenAIResponse({
@@ -2009,7 +2407,7 @@ export function createOpenAIRuntime({
         content: visibleText.value(),
         reasoning: reasoningText.value(),
         refusal: refusalText.value(),
-        toolCalls: new Map(arbitration.calls.map((call, index) => [
+        toolCalls: new Map(calls.map((call, index) => [
           index,
           {
             id: call.id,
@@ -2028,7 +2426,7 @@ export function createOpenAIRuntime({
             : clientWriteFailure();
         }
         emit(encoder.finalize({
-          calls: arbitration.calls,
+          calls,
           finishReason,
           usage,
         }));
