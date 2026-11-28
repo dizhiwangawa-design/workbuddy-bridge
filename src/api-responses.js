@@ -27,8 +27,9 @@ import {
   responsesHasToolLoop,
 } from './continuation-nudge.js';
 import {
-  CONTINUATION_RETRY_PROMPT,
+  CONTINUATION_RETRY_PROMPT_WITH_DONE,
   continuationRetryEnabled,
+  isDoneMarker,
   mergeReasoning,
   mergeToolCalls,
   mergeUsage,
@@ -1566,6 +1567,10 @@ export function createResponsesRuntime(options = {}) {
           retries: continuationCount,
           maxRetries: 1,
           dsmlTruncated: result.dsmlTruncated === true,
+          // Codex 走这条路径：工具结果在 messages 里就是 role:'tool'（见
+          // protocols/responses.js 的 *_output 归一化），所以这条结构判据可靠。
+          prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
+          structuralRescue: true,
         });
         if (prepared.toolsDeclared) {
           debug(stallDiagnostic({
@@ -1577,6 +1582,7 @@ export function createResponsesRuntime(options = {}) {
             prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
           }));
         }
+        let rescuedAsDone = false;
         if (continuation.retry) {
           continuationCount += 1;
           countContinuation({ cut: 1 });
@@ -1587,16 +1593,21 @@ export function createResponsesRuntime(options = {}) {
           prepared.body.messages ??= [];
           prepared.body.messages.push({
             role: 'user',
-            content: CONTINUATION_RETRY_PROMPT,
+            content: CONTINUATION_RETRY_PROMPT_WITH_DONE,
           });
+          // 强制工具调用：判定一旦触发，救援就要真的拿到调用，不能指望模型自觉。
+          // 配上一条指令里的 DONE 逃逸口，真的做完了的回合仍然可以诚实收尾。
+          prepared.body.tool_choice = 'required';
           countContinuation({ retried: 1 });
           const outcome = await requestRound(prepared.body);
           if (outcome === 'canceled') return await cancelPromise;
           clearTimers();
           const second = settleRound();
+          // DONE 是「确实做完了」的诚实收尾：不给用户看，也不算徒劳。
+          rescuedAsDone = !second.calls.length && isDoneMarker(second.content);
           // 两轮拼成一份终态：正文去重、推理接续、调用合并、token 累加。
           result = {
-            content: joinContinuationText(first.content, second.content),
+            content: joinContinuationText(first.content, rescuedAsDone ? '' : second.content),
             reasoning: mergeReasoning(first.reasoning, second.reasoning),
             calls: mergeToolCalls(first.calls, second.calls, { requestId: responseId }),
             callsComplete: first.callsComplete && second.callsComplete,
@@ -1619,7 +1630,7 @@ export function createResponsesRuntime(options = {}) {
           requestedMax: prepared.requestedMax,
           actuallyLimited: result.usage.completion_tokens >= Number(prepared.maxOutputTokens),
           // 进了救援却两轮都没拿到工具调用：这一轮不算完成。
-          turnCutExhausted: continuationCount > 0 && result.calls.length === 0,
+          turnCutExhausted: continuationCount > 0 && result.calls.length === 0 && !rescuedAsDone,
           previousResponseId,
           request: prepared,
         });

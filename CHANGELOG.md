@@ -26,6 +26,21 @@
 
 ### Added
 
+- **The decision no longer rests on a phrase list alone.** Widening the
+  announcement lexicon had become whack-a-mole: 66 verbs, 30 modal words and
+  11 rules, and a real 2026-11-28 Codex turn still came back
+  `no_announcement`. `/v1/responses` (the protocol codex uses) now also accepts
+  a **structural** signal — `prevRole === 'tool'` with zero tool calls in the
+  turn — as a cut, reason `turn_cut_structural`. Structure cannot be spelled
+  wrong, which is the point. The lexicon is kept as an extra signal, not as the
+  gate.
+  A forced rescue needs a way out, so this protocol pairs the structural branch
+  with two things the other two protocols deliberately do not get: the rescue
+  round sets `tool_choice: 'required'` (mapped by `workbuddyToolChoice`, with
+  `api-runtime.js` already forcing tools in its probe path), and the retry
+  instruction ends with a DONE escape hatch. A reply that is exactly `DONE` is
+  stripped before merging and counts as a genuine finish, so a turn that really
+  was over costs one extra round and zero unwanted actions.
 - **A sequencing adverb after a comma is still an announcement.** The
   un-subjected imperative pattern only fired at a sentence boundary, so a
   real 2026-11-28 stall was judged `no_announcement` and never rescued:

@@ -6,6 +6,7 @@ import {
   announcesNextStep,
   awaitsConfirmation,
   continuationRetryEnabled,
+  isDoneMarker,
   lastSentence,
   mergeReasoning,
   mergeToolCalls,
@@ -273,5 +274,41 @@ test('逗号后的顺序副词仍算宣布（真实停摆现场）', () => {
     '修好了，共改动 3 个文件，没有遗留问题。',
   ]) {
     assert.equal(decide(text).retry, false, '不该续跑：' + text);
+  }
+});
+test('结构性判据：刚跑完工具又零调用，不靠措辞也能判定截停', () => {
+  const quiet = '我把结果列在下面，你可以自己判断。'; // 不含任何宣布句型
+
+  // 没有结构前提时保持安静（聊天协议不启用，避免逼模型多做事）。
+  assert.equal(decide(quiet).retry, false);
+  assert.equal(decide(quiet, { prevRole: 'tool' }).retry, false, '没开 structuralRescue 不得启用');
+
+  // 结构前提成立时才启用，且原因单独可辨。
+  const structural = decide(quiet, { prevRole: 'tool', structuralRescue: true });
+  assert.equal(structural.retry, true, '工具轮后的纯叙述必须被救援');
+  assert.equal(structural.reason, 'turn_cut_structural');
+
+  // 完成措辞与确认闸仍然优先于结构判据。
+  assert.equal(
+    decide('任务全部完成，测试通过。', { prevRole: 'tool', structuralRescue: true }).reason,
+    'completion',
+  );
+  assert.equal(
+    decide('请确认是否继续下一步。', { prevRole: 'tool', structuralRescue: true }).reason,
+    'awaiting_confirmation',
+  );
+  // 上一轮不是工具结果时不启用结构判据。
+  assert.equal(
+    decide(quiet, { prevRole: 'assistant', structuralRescue: true }).retry,
+    false,
+  );
+});
+
+test('DONE 逃逸口只认整句标记', () => {
+  for (const text of ['DONE', 'done', 'DONE。', ' DONE ']) {
+    assert.equal(isDoneMarker(text), true, '应识别为完成标记：' + text);
+  }
+  for (const text of ['DONE了', '我先做完了', '', 'done, next step']) {
+    assert.equal(isDoneMarker(text), false, '不得识别为完成标记：' + text);
   }
 });

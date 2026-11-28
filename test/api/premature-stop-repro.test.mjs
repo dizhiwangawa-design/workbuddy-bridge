@@ -915,3 +915,102 @@ test('Case 6 · Responses：续跑徒劳时终态必须是 incomplete，不得�
     '这一轮确实没有工具调用',
   );
 });
+
+// ---------------------------------------------------------------- Case 7 / 8
+//
+// Codex 走 /v1/responses。判定不再只认措辞：刚跑完工具结果、这一轮零调用就收尾，
+// 结构上就说明它没干完。救援轮强制 tool_choice:'required'，并给出 DONE 逃逸口。
+function quietThenToolFrames({ res, round }) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  if (round === 1) {
+    res.write(encodeSseEvent('message', {
+      choices: [{ index: 0, delta: { content: '我把结果列在下面，你可以自己判断。' } }],
+    }));
+    res.end(encodeSseEvent('message', {
+      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1100, completion_tokens: 20, total_tokens: 1120 },
+    }) + 'data: [DONE]\n\n');
+    return;
+  }
+  res.write(encodeSseEvent('message', {
+    choices: [{
+      index: 0,
+      delta: { tool_calls: [{ index: 0, id: 'call_struct', function: { name: 'bash', arguments: '{"command":"ls"}' } }] },
+    }],
+  }));
+  res.end(encodeSseEvent('message', {
+    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    usage: { prompt_tokens: 1150, completion_tokens: 12, total_tokens: 1162 },
+  }) + 'data: [DONE]\n\n');
+}
+
+function quietThenDoneFrames({ res, round }) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.write(encodeSseEvent('message', {
+    choices: [{ index: 0, delta: { content: round === 1 ? '我把结果列在下面，你可以自己判断。' : 'DONE' } }],
+  }));
+  res.end(encodeSseEvent('message', {
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1100, completion_tokens: 8, total_tokens: 1108 },
+  }) + 'data: [DONE]\n\n');
+}
+
+const CODEX_INPUT = [
+  { role: 'user', content: '帮我核对 JS 实现里的 frame score。' },
+  { type: 'function_call', call_id: 'call_prev', name: 'bash', arguments: '{"command":"ls"}' },
+  { type: 'function_call_output', call_id: 'call_prev', output: 'ok' },
+];
+
+test('Case 7 · Responses(Codex)：非宣布型叙述也要被结构性救援，且救援轮强制工具', async (t) => {
+  const recorder = makeRecorder();
+  const { baseUrl } = await fixture(t, recorder.handler(quietThenToolFrames));
+
+  const { status, raw } = await postResponses(baseUrl, {
+    model: 'deepseek-v4.1-flash',
+    tools: RESPONSES_TOOLS,
+    stream: true,
+    input: CODEX_INPUT,
+  });
+
+  assert.equal(status, 200);
+  assert.equal(recorder.seen.length, 2, '工具轮后的纯叙述必须被救援，不能靠措辞表');
+  assert.equal(recorder.seen[1].body?.tool_choice, 'required', '救援轮必须强制工具调用');
+
+  const terminal = parseDataFrames(raw).findLast((event) => (
+    event.type === 'response.completed' || event.type === 'response.incomplete'
+  ));
+  assert.ok(terminal, '必须有终态事件');
+  assert.equal(terminal.type, 'response.completed');
+  assert.equal(
+    terminal.response.output.filter((item) => item.type === 'function_call').length,
+    1,
+    '救援拿到的工具调用必须出现在终态',
+  );
+});
+
+test('Case 8 · Responses(Codex)：回复 DONE 表示确实做完，终态 completed 且 DONE 不给用户看', async (t) => {
+  const recorder = makeRecorder();
+  const { baseUrl } = await fixture(t, recorder.handler(quietThenDoneFrames));
+
+  const { status, raw } = await postResponses(baseUrl, {
+    model: 'deepseek-v4.1-flash',
+    tools: RESPONSES_TOOLS,
+    stream: true,
+    input: CODEX_INPUT,
+  });
+
+  assert.equal(status, 200);
+  assert.equal(recorder.seen.length, 2);
+  // 提示词里必须带上逃逸口，否则强制工具会逼模型去做已经不需要做的事。
+  const retryBody = JSON.stringify(recorder.seen[1].body?.input ?? recorder.seen[1].body ?? {});
+  assert.match(retryBody, /DONE/, '救援指令必须包含 DONE 逃逸口');
+
+  const terminal = parseDataFrames(raw).findLast((event) => (
+    event.type === 'response.completed' || event.type === 'response.incomplete'
+  ));
+  assert.equal(terminal.type, 'response.completed', 'DONE 是诚实收尾，不是徒劳');
+  assert.equal(terminal.response.status, 'completed');
+  const text = JSON.stringify(terminal.response.output);
+  assert.ok(!/DONE/.test(text), 'DONE 标记不得下发给用户');
+  assert.match(text, /我把结果列在下面/, '第一轮的正文必须保留');
+});

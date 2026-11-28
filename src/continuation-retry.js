@@ -27,6 +27,22 @@
 export const CONTINUATION_RETRY_PROMPT =
   '继续。直接执行下一步，不要再描述计划或复述已经做过的事。';
 
+/**
+ * 带逃逸口的续跑指令。
+ *
+ * 只在「救援轮强制工具调用」的协议上使用：强制调用会让真的做完了的回合也被逼出一次
+ * 多余操作，所以必须同时给模型一个诚实收尾的出口。不带逃逸口时不能用强制——那等于
+ * 逼模型去做已经不需要做的事。
+ */
+export const CONTINUATION_RETRY_PROMPT_WITH_DONE =
+  CONTINUATION_RETRY_PROMPT
+  + '如果你判断任务已经全部完成、没有下一步可做，只回复 DONE（不要调用任何工具）。';
+
+/** 模型用它表示「确实做完了」。桥接会在合并正文前把它剥掉，不给用户看。 */
+export function isDoneMarker(text) {
+  return /^done[.!。！]?$/i.test(String(text ?? '').trim());
+}
+
 /** 判定只看正文末尾若干字符：正文中间提到「接下来」不该触发。 */
 const TAIL_CHARS = 220;
 
@@ -250,6 +266,8 @@ export function shouldContinueTurn({
   retries = 0,
   maxRetries = 1,
   dsmlTruncated = false,
+  prevRole = null,
+  structuralRescue = false,
 } = {}) {
   if (!enabled) return { retry: false, reason: 'disabled' };
   // 信封被截断（模型把工具调用标记写进正文却没写完）是「话没说完」的最强证据：
@@ -271,6 +289,12 @@ export function shouldContinueTurn({
   // 也不被完成措辞顺手放过。
   if (awaitsConfirmation(content)) return { retry: false, reason: 'awaiting_confirmation' };
   if (announcesCompletion(content)) return { retry: false, reason: 'completion' };
+  // 刚跑完工具、这一轮却零调用：模型多半只是叙述了一句就停了。这条判据只看结构，
+  // 不依赖措辞表——措辞是开放集合，补不完（66 个动词、30 个模态词仍然漏）。
+  // 只在调用方同时提供了「逃逸口 + 强制工具」的兜底时才启用，否则误续会逼模型多做事。
+  if (structuralRescue && prevRole === 'tool') {
+    return { retry: true, reason: 'turn_cut_structural' };
+  }
   if (!announcesNextStep(content)) return { retry: false, reason: 'no_announcement' };
   return { retry: true, reason: 'turn_cut' };
 }
