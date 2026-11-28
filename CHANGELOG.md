@@ -72,8 +72,56 @@
   (1 → 2 → 4 … min, 30 min cap, still the fallback). The same deadline goes
   back to the client as `Retry-After` in the error response.
 
-### Fixed
+### Added
 
+- **Turn-cut recovery now covers `/v1/chat/completions` and `/v1/messages`, not just
+  `/v1/responses`.** The predicate and the retry round were previously wired into the
+  Responses runtime only, so a Chat or Anthropic client that hit "announce the next
+  step, then stop" still had the turn handed back with no way to recover. Both
+  runtimes now share `shouldContinueTurn`: same account, same lease (never
+  re-picked — that would mis-bill the pool), one extra round bounded at one retry,
+  and the same `cut`/`retried`/`rescued` counters.
+  The two runtimes cannot copy the Responses strategy, because neither encoder's
+  `finalize()` can emit text that was never streamed. So instead of suppressing the
+  second round's live deltas, **both rounds stream normally and the terminal body is
+  simply the concatenation of everything already sent** — one text pipeline, no
+  strip/merge step, no live-snapshot overwrite. The cost is that a model which
+  repeats itself appears twice; the alternative (text in the stream but missing from
+  the terminal body) is strictly worse for the client. Verified by asserting that the
+  non-streaming terminal text is byte-identical to the concatenated stream deltas, on
+  both protocols.
+  Timeout budget is a fixed `totalDeadline` re-armed against the remaining time, so
+  the retry spends what is left of the original `totalTimeoutMs` instead of getting a
+  fresh budget. The first round's reader is explicitly cancelled before the round is
+  reset (the same leak fixed earlier on Responses), and `finishGrace` is re-armed on
+  the Anthropic side — `clearTimeout` alone left the timer reference non-null and the
+  second round would hang until the idle timeout.
+  Locked by `test/api/premature-stop-repro.test.mjs` Case 4 (a two-round all-prose
+  turn must stop at 2 upstream requests — an unbounded retry would turn one
+  conversation into a request storm) and Case 5 (stream/terminal consistency).
+- **The turn-cut predicate now recognises how coding agents actually phrase a next
+  step.** The announcement table required "announcement word + action verb", but its
+  verb list held only write-side verbs (`把`/`改`/`写`/`检查`…) and its modal list
+  lacked the adverbs that sit between them. Replaying the 10 announcement-shaped
+  turns from a real codex session (`~/.codex/sessions/2026/11/26/rollout-…jsonl`,
+  34 assistant messages) against the previous predicate caught **2 of 10** — so 8 of
+  10 cuts were never recovered. Three independent gaps:
+  `启动`/`停服`/`提交`/`汇总`/`收尾` missing from the verb set (`接下来启动全新实例`,
+  `现在精确停服、提交该修正`); `继续`/`开始`/`着手` missing from the first-person modal
+  set (`我继续核对代码规模`); and no pattern at all for the subjectless imperative
+  (`再核对一次…`, `最后确认…`, `先收尾…`) that coding agents use constantly in long
+  turns. All three are covered now.
+  The wider table surfaced a **false positive that the old table hid**: `我先核对…，
+  避免把目录数量误报成功能完成。` ends on the word `完成`, so the weak completion
+  pattern fired and the turn was treated as finished. An explicit "I will now do X"
+  now outranks a weak completion word in the same tail — which is the asymmetry the
+  predicate already documents (a wrong retry costs one request; a wrong finish means
+  the user never gets an answer). The subjectless-imperative pattern is also held to
+  real sentence boundaries only (`。！？` or newline, never a comma) so that
+  `修好了，共改动 3 个文件，没有遗留问题。` and `接下来你可以在面板查看。` stay quiet.
+  Locked by `test/api/premature-stop-repro.test.mjs` Case 1b/1c (10 announcements
+  must fire, 11 narration/completion lines must not) and by the existing 11 guard
+  cases in `continuation-retry-unit.test.mjs`.
 - **A truncated tool-call envelope no longer ends the turn silently.** When the model
   writes a DSML envelope into the content channel and the stream stops mid-invoke,
   `snapshot()` reported `finishReason: 'length'`. The continuation predicate only

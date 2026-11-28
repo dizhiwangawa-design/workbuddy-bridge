@@ -30,10 +30,31 @@ export const CONTINUATION_RETRY_PROMPT =
 /** 判定只看正文末尾若干字符：正文中间提到「接下来」不该触发。 */
 const TAIL_CHARS = 220;
 
-/** 动作动词集：宣布型措辞后面必须真的跟一个动作，否则只是「接下来你可以…」。 */
-const ACTION = '把|补|改|加|写|跑|看|做|实现|处理|修|删|移|挂|接|检查|验证|执行|运行|创建|新增|更新|替换|开始|继续|重新';
-/** 宣布与动作之间允许出现的模态词。 */
-const MODAL = '就|再|会|将|要|去|来|先|马上|立刻|需要';
+/**
+ * 动作动词集：宣布型措辞后面必须真的跟一个动作，否则只是「接下来你可以…」。
+ *
+ * 这张表是判定能否接住「推一步断一步」的关键，缺一个词就等于漏一类现场。
+ * 2026-11-26 的实测漏词（全部来自真实会话，之前一致命中不到）：
+ *   「我先确认 JS 原始实现…」（确认）、「我再查一下配置文件」（查/查一下）、
+ *   「我先核对一下实现」（核对）、「我先定位问题」（定位）、「我来分析一下」（分析）。
+ * 编码 Agent 的措辞集中在「查证类」而不是「写入类」，所以这里必须两类都收。
+ */
+const ACTION = '把|补|改|加|写|跑|看|做|实现|处理|修|删|移|挂|接|检查|验证|执行|运行|创建|新增|更新|替换|开始|继续|重新'
+  // 查证类（编码 Agent 最高频）
+  + '|确认|核实|核对|查|找|搜|读|打开|定位|分析|排查|对比|比对|复现|测试|试跑|调试'
+  // 部署 / 生命周期类：真实会话里「现在启动全新实例」「精确停服、提交该修正」
+  + '|启动|重启|停服|停机|部署|发布|提交|推送|合并|回滚'
+  // 整理 / 汇总类：「给出可据以接手的完成度快照」「按四层口径汇总」
+  + '|汇总|整理|梳理|归拢|收尾|补全|进入|推进|落地|对齐|校准|复核|复算|跑通';
+/**
+ * 宣布与动作之间允许出现的模态词。
+ *
+ * 「继续」在这里是模态而不是动作：真实会话里「我**继续**核对代码规模」的谓词是
+ * 「核对」，把「继续」只当动作会让「我继续 + 动词」整句漏判。
+ */
+const MODAL = '就|再|会|将|要|去|来|先|马上|立刻|需要|继续|开始|着手|进一步|逐一|逐个|一并'
+  // 副词：「现在精确停服」「先仔细核对」——副词插在模态与动词之间，之前整句漏判。
+  + '|精确|准确|仔细|认真|严格|彻底|完整|全面|重新|再次|直接|立即|尽快';
 
 /**
  * 宣布型措辞。中英混合，覆盖实测到的两类形态：
@@ -51,8 +72,16 @@ const ANNOUNCE_PATTERNS = [
   // 现在(我)(就)(去|来|把|补|…)
   new RegExp(`(?:^|[。！？；：，,.;!?\\n\\s])现在(?:我)?(?:${MODAL})*(?:${ACTION})`),
   // 第一人称意志：我会 / 我将 / 我先 / 我这就
-  new RegExp(`我(?:会|将|先|接着|这就|马上|立刻)(?:${MODAL})*(?:${ACTION})`),
+  new RegExp(`我(?:会|将|先|接着|这就|马上|立刻|继续|开始|着手|进一步)(?:${MODAL})*(?:${ACTION})`),
+  // 我再 / 我来 / 我去 + 动作：「我再查一下配置」「我来分析一下」。
+  // 这两类在真实会话里和「我先…」一样常见，之前整体漏判。
+  new RegExp(`我(?:再|来|去|需要|得)(?:${MODAL})*(?:${ACTION})`),
   // 句首或跟在冒号后的「继续」：「测试继续通过」不会被命中
+  // 无主语的祈使句：句首或句号后直接是「先收尾…」「再核对一次…」「最后确认…」。
+  // 编码 Agent 在长任务里极常用省略主语的写法（实测 5/10 条真实停摆句属于这类）。
+  // 只在真正的句子边界后成立：逗号/冒号后的短句是叙述，不是宣布。
+  // 且必须带一个前导词或模态词，否则「共改动 3 个文件」这类也会被当成动作。
+  new RegExp(`(?:^|[。！？\n])\s*(?:(?:再|先|然后|接着|最后|另外|同时|随后)(?:${MODAL})*|(?:${MODAL})+)(?:${ACTION})`),
   /(?:^|[。！？；：\n])\s*继续/,
   // 英文：let me / i'll / i will / next / then i / now (i|we)
   /(?:^|[.!?;:,\n]\s*)(?:let me|let's|next[,:]?\s|then i(?:'ll| will| need)?|now (?:i|we))\b/i,
@@ -108,9 +137,32 @@ export function lastSentence(text) {
 export function announcesCompletion(text) {
   const tail = tailOf(text).trim();
   if (!tail) return false;
-  if (STRONG_FINAL_PATTERNS.some((pattern) => pattern.test(tail))) return true;
   const sentence = lastSentence(tail);
-  return WEAK_FINAL_PATTERNS.some((pattern) => pattern.test(sentence));
+  const weak = WEAK_FINAL_PATTERNS.some((pattern) => pattern.test(sentence));
+
+  if (!weak) {
+    return STRONG_FINAL_PATTERNS.some((pattern) => pattern.test(tail));
+  }
+
+  // WEAK 命中时不能直接判完成：真实会话里有「我先核对…避免把目录数量误报成
+  // 功能完成。」这种句子——末句以「完成」结尾，但它是**说明**而不是收尾。
+  // 判定刻意不对称（误续只多一轮，误判不续用户永远收不到答复），所以只要
+  // 同一段尾部里存在明确的「我将要做 X」，就以它为准。
+  if (sentence !== tail && announcesNextStepStrong(tail)) return false;
+  if (announcesNextStepStrong(tail)) return false;
+  return true;
+}
+
+/**
+ * 「宣布下一步」的强证据：句子里有主语 + 意志/祈使 + 动作。
+ *
+ * 与 announcesNextStep 的区别：这里不依赖尾部 220 字窗，只看给定字符串本身，
+ * 供 announcesCompletion 做冲突消解用。
+ */
+function announcesNextStepStrong(text) {
+  const value = String(text ?? '');
+  if (!value.trim()) return false;
+  return ANNOUNCE_PATTERNS.some((pattern) => pattern.test(value));
 }
 
 /**
