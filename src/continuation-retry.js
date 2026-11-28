@@ -165,6 +165,41 @@ const STRONG_FINAL_PATTERNS = [
   /(?:没有|无)(?:遗留|待办|剩余|未完成)/,
 ];
 
+/**
+ * 条件从句里的「通过 / 完成」不是断言。
+ *
+ * 真实停摆：「…现在做最后一次完整门禁并检查 diff 范围；如果全部通过，就提交这次
+ * Sync 收口。」——「全部通过」是**条件**，命中 STRONG 后整轮被判完成、救援放弃，
+ * 客户端随即停摆（日志里表现为 retryReason=completion 且 prevRole=tool）。
+ */
+const CONDITIONAL_LEAD = /(?:如果|若|一旦|假如|倘若|只要|除非|待|等到)[^。！？!?\n]*$/;
+
+function inConditionalClause(text, index) {
+  return CONDITIONAL_LEAD.test(text.slice(Math.max(0, index - 40), index));
+}
+
+/** STRONG 逐条扫描，跳过落在条件从句里的命中。 */
+function strongCompletion(tail) {
+  for (const pattern of STRONG_FINAL_PATTERNS) {
+    const flags = pattern.flags.includes('g') ? pattern.flags : pattern.flags + 'g';
+    const global = new RegExp(pattern.source, flags);
+    for (let match = global.exec(tail); match; match = global.exec(tail)) {
+      if (!inConditionalClause(tail, match.index)) return true;
+      if (match.index === global.lastIndex) global.lastIndex += 1;
+    }
+  }
+  return false;
+}
+
+/** WEAK 全是末尾锚定，单次匹配即可；同样跳过条件从句。 */
+function weakCompletion(sentence) {
+  for (const pattern of WEAK_FINAL_PATTERNS) {
+    const match = pattern.exec(sentence);
+    if (match && !inConditionalClause(sentence, match.index)) return true;
+  }
+  return false;
+}
+
 const WEAK_FINAL_PATTERNS = [
   /(?:完成|搞定|结束|收工)(?:了)?[。！!.]?$/,
   /(?:通过|全绿)(?:了)?[。！!.]?$/,
@@ -200,10 +235,10 @@ export function announcesCompletion(text) {
   const tail = tailOf(text).trim();
   if (!tail) return false;
   const sentence = lastSentence(tail);
-  const weak = WEAK_FINAL_PATTERNS.some((pattern) => pattern.test(sentence));
+  const weak = weakCompletion(sentence);
 
   if (!weak) {
-    return STRONG_FINAL_PATTERNS.some((pattern) => pattern.test(tail));
+    return strongCompletion(tail);
   }
 
   // WEAK 命中时不能直接判完成：真实会话里有「我先核对…避免把目录数量误报成

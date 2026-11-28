@@ -304,6 +304,29 @@ test('结构性判据：刚跑完工具又零调用，不靠措辞也能判定�
   );
 });
 
+test('条件从句里的「通过」不是完成断言', () => {
+  // 2026-11-28 现场：日志 retryReason=completion 且 prevRole=tool —— 结构性判据
+  // 本可救援，却被这句里的「如果全部通过」抢先判成完成，客户端于是停摆。
+  const target = '文档已与最终实机数据对齐。现在做最后一次完整门禁并检查 diff 范围；'
+    + '如果全部通过，就提交这次 Sync 收口。';
+  assert.equal(announcesCompletion(target), false, '条件不是结论');
+  const decision = decide(target, { prevRole: 'tool', structuralRescue: true });
+  assert.equal(decision.retry, true);
+  assert.equal(decision.reason, 'turn_cut_structural');
+
+  for (const text of [
+    '如果全部通过，就提交这次收口。',
+    '一旦测试通过，我就提交。',
+    '若没有遗留问题，就收尾。',
+  ]) {
+    assert.equal(announcesCompletion(text), false, '条件句不得判完成：' + text);
+  }
+  // 真结论仍必须拦住，别把护栏拆了。
+  for (const text of ['任务全部完成，测试通过。', '测试通过。', '没有遗留问题。']) {
+    assert.equal(announcesCompletion(text), true, '真结论仍须判完成：' + text);
+  }
+});
+
 test('DONE 逃逸口只认整句标记', () => {
   for (const text of ['DONE', 'done', 'DONE。', ' DONE ']) {
     assert.equal(isDoneMarker(text), true, '应识别为完成标记：' + text);

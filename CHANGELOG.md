@@ -26,6 +26,14 @@
 
 ### Added
 
+- **A condition is not a conclusion.** The completion predicate matched
+  `全部通过` inside 「…如果全部通过，就提交这次 Sync 收口。」, decided the turn
+  was finished, and skipped the rescue the structural judge would have taken —
+  the client then sat idle (observed as `retryReason="completion"` with
+  `prevRole="tool"`). `announcesCompletion` now scans every match and ignores
+  those sitting in a conditional clause (`如果`/`若`/`一旦`/`假如`/`倘若`/`只要`/
+  `除非`/`待`/`等到`), for the strong and weak pattern sets alike. Genuine
+  conclusions (「任务全部完成，测试通过。」) still block the rescue.
 - **The decision no longer rests on a phrase list alone.** Widening the
   announcement lexicon had become whack-a-mole: 66 verbs, 30 modal words and
   11 rules, and a real 2026-11-28 Codex turn still came back
