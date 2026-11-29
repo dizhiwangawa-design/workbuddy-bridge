@@ -167,6 +167,27 @@ const TOOLS = [{
   parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
 }];
 
+/**
+ * 续跑的唯一合法入口：**同一用户回合里已经发生过工具往返**。
+ *
+ * 新契约把「末句措辞」从判据降级成「只能否决」，放行只来自宿主持有的回合台账
+ * （src/turn-state.js）。所以这些守机械行为的用例必须先把台账喂成「本回合有往返」：
+ * 最后一条 user 之后的 function_call + 配对 function_call_output，就是台账里
+ * hadToolProgress 的事实来源。input 仍是一份普通的历史，改动只发生在触发条件上。
+ */
+function inputAfterToolRound(userText, {
+  callId = 'call_prev',
+  name = 'exec_command',
+  args = '{"cmd":"cargo build"}',
+  output = 'ok',
+} = {}) {
+  return [
+    { role: 'user', content: userText },
+    { type: 'function_call', call_id: callId, name, arguments: args },
+    { type: 'function_call_output', call_id: callId, output },
+  ];
+}
+
 async function post(baseUrl, body) {
   const response = await fetch(`${baseUrl}/v1/responses`, {
     method: 'POST',
@@ -176,7 +197,7 @@ async function post(baseUrl, body) {
   return { status: response.status, raw: await response.text() };
 }
 
-test('只宣布下一步的纯文字收尾会触发本轮续跑，而不是交还控制权', async (t) => {
+test('工具往返之后只宣布下一步的纯文字收尾会触发本轮续跑，而不是交还控制权', async (t) => {
   const bodies = [];
   let requests = 0;
   const { baseUrl } = await fixture(t, async (req, res) => {
@@ -192,16 +213,31 @@ test('只宣布下一步的纯文字收尾会触发本轮续跑，而不是交�
     toolSse(res);
   });
 
-  const { status, raw } = await post(baseUrl, { input: '把 store 修好，再挂 Sync 路由' });
+  const { status, raw } = await post(baseUrl, {
+    input: inputAfterToolRound('把 store 修好，再挂 Sync 路由'),
+  });
   const completed = finalResponse(raw);
   const calls = (completed?.output || []).filter((item) => item.type === 'function_call');
 
   assert.equal(status, 200);
   assert.equal(requests, 2, '宣布下一步之后应该向上游再要一轮，而不是直接结束');
   assert.equal(calls.length, 1, '续跑后的工具调用必须出现在同一份响应里');
-  // 续跑请求必须显式要求「别再描述计划」
-  const followUp = JSON.stringify(bodies[1].messages);
-  assert.match(followUp, /继续|直接执行/, '续跑请求要带一条明确的继续指令');
+  // 续跑轮只做两件事：把第一轮已展示的正文原样放回历史，再追加一条 system 的
+  // 回合续跑指令。**不**注入 user 身份的「继续」、**不**强制 tool_choice、
+  // **不**暴露桥接私有哨兵——这三条正是旧契约被废弃的原因。
+  const followUp = bodies[1].messages;
+  const added = followUp.slice(-2);
+  assert.deepEqual(added.map((message) => message.role), ['assistant', 'system'],
+    '续跑轮必须把第一轮正文作为 assistant 放回历史，再追加 system 指令');
+  assert.equal(added[0].content, '`Store` 已修复并编译通过。接着把 manifest/bucket/看板挂到 Sync 路由，再补集成测试。',
+    '第一轮已展示的 assistant 正文必须原样回到历史');
+  assert.match(String(added[1].content), /回合续跑/, '续跑指令必须是 system 身份');
+  assert.ok(
+    !followUp.some((message) => message.role === 'user' && /继续/.test(JSON.stringify(message))),
+    '不得注入 user 身份的「继续」',
+  );
+  assert.notEqual(bodies[1].tool_choice, 'required', '续跑轮不得强制 tool_choice=required');
+  assert.ok(!JSON.stringify(bodies[1]).includes('__wb_finish'), '续跑轮不得暴露 __wb_finish');
 });
 
 test('续跑会把新一轮的工具调用接在同一份响应里，且不重复上一轮的说明文字', async (t) => {
@@ -228,7 +264,7 @@ test('续跑会把新一轮的工具调用接在同一份响应里，且不重�
     }) + 'data: [DONE]\n\n');
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
   const completed = finalResponse(raw);
   const text = outputText(completed);
 
@@ -238,33 +274,39 @@ test('续跑会把新一轮的工具调用接在同一份响应里，且不重�
   assert.ok(occurrences <= 1, `说明文字重复了 ${occurrences} 次`);
 });
 
-test('真正的最终总结：探测轮由哨兵确认后收尾', async (t) => {
+test('真正的最终总结：显式声明 final 时只请求一轮、零调用收尾', async (t) => {
+  const bodies = [];
   let requests = 0;
   const { baseUrl } = await fixture(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     requests += 1;
-    if (requests === 1) {
-      textSse(res, '全部完成。`node test/run.mjs` 73 通过 / 0 失败，`node test/api/run.mjs` 全绿。');
-      return;
-    }
-    toolSse(res, { name: '__wb_finish', args: '{"summary":"done"}' });
+    // 新契约里「确实做完」只有一条证据：模型自己声明本回合已交付。
+    textSse(res, '全部完成。`node test/run.mjs` 73 通过 / 0 失败，`node test/api/run.mjs` 全绿。<!--wb-turn {"state":"final"}-->');
   });
 
   const { raw } = await post(baseUrl, { input: '跑一下测试然后告诉我结果' });
   const completed = finalResponse(raw);
+  const text = outputText(completed);
 
-  // 判定不再猜句子：短输出一律探测一轮，由模型选哨兵还是选真工具。
-  assert.equal(requests, 2, '探测轮是设计的一部分');
-  assert.equal(completed?.status, 'completed', '哨兵确认后用户仍然收到答复');
+  assert.equal(requests, 1, '声明 final 之后不得再要探测轮');
+  assert.equal(completed?.status, 'completed', '用户仍然收到答复');
+  assert.ok(!completed?.incomplete_details, '收尾不是 incomplete');
   assert.equal(
     (completed?.output || []).filter((item) => item.type === 'function_call').length,
     0,
-    '哨兵不得作为工具调用下发给客户端',
+    '零调用：没有任何调用可下发给客户端',
   );
+  assert.match(text, /73 通过/, '第一轮正文必须保留');
+  assert.ok(!text.includes('wb-turn'), '状态声明必须从正文剥掉');
+  // 旧契约的三件套都已废弃：哨兵、强制探测、自定义 incomplete 原因。
+  assert.ok(!JSON.stringify(bodies).includes('__wb_finish'), '不得再暴露 __wb_finish');
+  assert.notEqual(bodies[0].tool_choice, 'required', '不得强制 tool_choice=required');
+  assert.ok(!JSON.stringify(completed).includes('turn_cut_exhausted'), '不得再出现 turn_cut_exhausted');
 });
 
-test('已完成型收尾：每种措辞都经哨兵确认后收尾', async (t) => {
+test('已完成型收尾：收尾措辞本身只请求一轮，不再有探测轮', async (t) => {
   const finals = [
     '任务全部完成，测试通过。',
     'All steps are complete; tests pass.',
@@ -272,20 +314,33 @@ test('已完成型收尾：每种措辞都经哨兵确认后收尾', async (t) =
     '完成。',
   ];
   for (const text of finals) {
+    const bodies = [];
     let requests = 0;
     const { baseUrl } = await fixture(t, async (req, res) => {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
+      bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       requests += 1;
-      if (requests === 1) {
-        textSse(res, text);
-        return;
-      }
-      toolSse(res, { name: '__wb_finish', args: '{"summary":"done"}' });
+      textSse(res, text);
     });
     const { raw } = await post(baseUrl, { input: '做完了吗' });
-    assert.equal(requests, 2, `短输出必须探测一轮：「${text}」`);
-    assert.equal(finalResponse(raw)?.status, 'completed', `哨兵确认后仍应完成：「${text}」`);
+    const completed = finalResponse(raw);
+
+    assert.equal(requests, 1, `已完成措辞不得再要探测轮：「${text}」`);
+    assert.equal(completed?.status, 'completed', `仍然要给用户答复：「${text}」`);
+    assert.ok(!completed?.incomplete_details, `不得收成 incomplete：「${text}」`);
+    assert.equal(
+      (completed?.output || []).filter((item) => item.type === 'function_call').length,
+      0,
+      `零调用，没有任何调用可下发：「${text}」`,
+    );
+    // 旧契约的三件套都已废弃：哨兵、强制探测、自定义 incomplete 原因。
+    assert.ok(!JSON.stringify(bodies).includes('__wb_finish'), `不得再暴露 __wb_finish：「${text}」`);
+    assert.notEqual(bodies[0].tool_choice, 'required', `不得强制 tool_choice=required：「${text}」`);
+    assert.ok(
+      !JSON.stringify(completed).includes('turn_cut_exhausted'),
+      `不得再出现 turn_cut_exhausted：「${text}」`,
+    );
   }
 });
 
@@ -337,7 +392,7 @@ test('流式续跑：SSE 事件序列合法、sequence_number 单调、工具调
     toolSse(res, { id: 'call_1', name: 'exec_command', args: '{"cmd":"ls"}' });
   });
 
-  const { status, raw } = await post(baseUrl, { input: '补 Sync 路由', stream: true });
+  const { status, raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由'), stream: true });
   assert.equal(status, 200);
   assert.equal(requests, 2, '流式路径也要续跑');
 
@@ -401,7 +456,7 @@ test('续跑期间客户端取消：立刻放弃续跑，不留悬挂请求，�
     body: JSON.stringify({
       model: 'deepseek-v4.1-flash',
       tools: TOOLS,
-      input: '补 Sync 路由',
+      input: inputAfterToolRound('补 Sync 路由'),
       stream: true,
     }),
     signal: controller.signal,
@@ -446,7 +501,7 @@ test('续跑后的 call_id 能跟上一次响应回传的 function_call_output �
     toolSse(res, { id: 'call_first', name: 'exec_command', args: '{"cmd":"a"}' });
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
   const completed = finalResponse(raw);
   const calls = (completed?.output || []).filter((item) => item.type === 'function_call');
   assert.equal(calls.length, 1);
@@ -497,7 +552,7 @@ test('两轮 call_id 撞车时续跑合并会改名，保持唯一', async (t) =
     }) + 'data: [DONE]\n\n');
   });
 
-  const { raw } = await post(baseUrl, { input: '跑两个命令' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('跑两个命令') });
   const completed = finalResponse(raw);
   const calls = (completed?.output || []).filter((item) => item.type === 'function_call');
   assert.ok(calls.length >= 1, '必须至少留下一个工具调用');
@@ -548,7 +603,7 @@ test('流式续跑：上一轮的说明文字在增量与终态里都只出现�
     }) + 'data: [DONE]\n\n');
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由', stream: true });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由'), stream: true });
   const events = parseSse(raw);
   const streamed = events
     .filter((event) => event.type === 'response.output_text.delta')
@@ -596,7 +651,7 @@ test('续跑上报的 input_tokens 取两轮较大值，不把重发的上下文
     }) + 'data: [DONE]\n\n');
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
   const completed = finalResponse(raw);
 
   assert.equal(requests, 2, '必须真的续跑，否则没有两轮 usage 可合并');
@@ -663,7 +718,7 @@ test('续跑第二轮会重新武装 finishGrace，不会挂到 idleTimeout', as
   }, { config: { finishGraceMs: 200, idleTimeoutMs: 2000, totalTimeoutMs: 8000 } });
 
   const startedAt = Date.now();
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
   const elapsed = Date.now() - startedAt;
   const completed = finalResponse(raw);
 
@@ -698,7 +753,7 @@ test('续跑丢弃第一轮 reader 时会把它真正关掉，不泄漏上游连
     toolSse(res, { id: 'call_1', name: 'exec_command', args: '{"cmd":"ls"}' });
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由' });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
   assert.equal(requests, 2);
   assert.ok(finalResponse(raw), '两轮都要有终态');
 
@@ -732,7 +787,7 @@ test('续跑仍受同一个 totalTimeoutMs 约束，不另给一份预算', asyn
   }, { config: { totalTimeoutMs: 600, idleTimeoutMs: 1500, finishGraceMs: 50 } });
 
   const startedAt = Date.now();
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由', stream: true });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由'), stream: true });
   const elapsed = Date.now() - startedAt;
   const terminal = parseSse(raw).findLast((event) => [
     'response.completed', 'response.incomplete', 'response.failed',
@@ -768,7 +823,7 @@ test('续跑时推理通道的增量拼接与终态一致，第一轮思考不�
     }) + 'data: [DONE]\n\n');
   });
 
-  const { raw } = await post(baseUrl, { input: '补 Sync 路由', stream: true, reasoning: { effort: 'high' } });
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由'), stream: true, reasoning: { effort: 'high' } });
   const events = parseSse(raw);
   const completed = events.findLast((event) => event.type === 'response.completed');
   const reasoning = completed.response.output
@@ -827,5 +882,33 @@ test('信封写进正文却没写完（DSML_TRUNCATED）必须触发续跑，而
     .map((event) => event.delta || '')
     .join('');
   assert.ok(!streamed.includes('DSML'), `半截信封不得泄漏给客户端：${JSON.stringify(streamed)}`);
+});
+
+test('裸措辞不再触发续跑：措辞不能单独决定放行', async (t) => {
+  // 本次修复要固化的边界。修复前：末句命中 ANNOUNCE 词表就再要一轮，于是
+  // 「接下来我会补 Sync 路由。」这一句自己就是放行凭证。修复后：放行只来自
+  // 宿主持有的回合台账——这里既没有工具往返、也没有状态声明，属于兼容模式，
+  // 上游说什么就原样交付，只请求一轮。同一条上游帧在 :200 那条用例里会续跑，
+  // 差别只在于台账里有没有可执行证据。
+  const bodies = [];
+  let requests = 0;
+  const { baseUrl } = await fixture(t, async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    requests += 1;
+    textSse(res, '接下来我会补 Sync 路由。');
+  });
+
+  const { status, raw } = await post(baseUrl, { input: '把 store 修好，再挂 Sync 路由' });
+  const completed = finalResponse(raw);
+  const calls = (completed?.output || []).filter((item) => item.type === 'function_call');
+
+  assert.equal(status, 200);
+  assert.equal(requests, 1, '没有可信回合状态时只能请求一轮，措辞不放行');
+  assert.equal(calls.length, 0, '兼容模式不得凭空造出调用');
+  assert.equal(completed?.status, 'completed', '仍要正常收尾');
+  assert.ok(!JSON.stringify(bodies).includes('__wb_finish'), '不得暴露 __wb_finish');
+  assert.notEqual(bodies[0].tool_choice, 'required', '不得强制 tool_choice=required');
 });
 

@@ -1680,6 +1680,64 @@ export function createResponsesRuntime(options = {}) {
         // 跟着"回合里还有步骤"走会让 Codex 在收尾之后继续要请求，撞成无限续跑。
         let grantedFollowUp = false;
 
+        if (decision.action === 'continue') {
+          // 同一用户回合内继续。**不**替用户追加授权（不注入 user 身份的「继续」），
+          // **不**强制 tool_choice，**不**暴露桥接私有工具。做法只有一条：把刚刚
+          // 展示过的 assistant 进度原样放回历史，让模型在同一轮里补上那一步。
+          continuationCount += 1;
+          countContinuation({ cut: 1 });
+          debug(`Responses ${responseId} continues turn: ${decision.reason}`);
+          const first = result;
+          resetRound();
+          prepared.body.messages ??= [];
+          if (first.content.trim()) {
+            // 带回刚展示的报告。丢掉它（#5 的 probe 就是这样）模型会重写报告或
+            // 直接重复上一轮，用户就看不到"接着做"的效果。
+            prepared.body.messages.push({ role: 'assistant', content: first.content });
+          }
+          prepared.body.messages.push({
+            role: 'system',
+            content: CONTINUATION_INSTRUCTION_HEAD
+              + ' 只执行当前用户回合里尚未完成的那一步，'
+              + CONTINUATION_RETRY_PROMPT,
+          });
+          countContinuation({ retried: 1 });
+          const outcome = await requestRound(prepared.body);
+          if (outcome === 'canceled') return await cancelPromise;
+          clearTimers();
+          const second = settleRound();
+          // 第一轮零调用正是续跑的前提，所以不需要合并调用表。
+          const secondStripped = extractTurnDeclaration(second.content);
+          second.content = secondStripped.text;
+          result = {
+            content: joinContinuationText(first.content, second.content),
+            reasoning: mergeReasoning(first.reasoning, second.reasoning),
+            calls: second.calls,
+            callsComplete: first.callsComplete && second.callsComplete,
+            usage: mergeUsage(first.usage, second.usage),
+            finishReason: second.finishReason,
+          };
+          ledger = turnLedger.observe(turn.key, {
+            userText: turn.userText,
+            declaration: secondStripped.declaration,
+            completedIds: roundTrips.completedIds,
+            content: second.content,
+          });
+          decision = decideFor(result);
+          if (second.calls.length) countContinuation({ rescued: 1 });
+          // 一次请求内部只续跑一次。第二轮仍然是纯正文，就不能把"还需要继续"
+          // 原样丢给客户端——客户端会当成任务结束，用户还是收不到下文。
+          // 转成可恢复的阻塞交付，把待办写清楚。
+          if (decision.action === 'continue') {
+            decision = {
+              ...decision,
+              action: 'block',
+              reason: 'continuation_budget_spent',
+              blocking: blockingMessage(decision.pending),
+            };
+          }
+        }
+
         // 等待与阻塞必须在**发布之前**落定：函数调用还没进终态，就不会有
         // output_item.done 发给客户端，断线重放同样拿不到。报告与工具同批返回、
         // 并行调用，都在这一个点上被拦。
@@ -1715,6 +1773,25 @@ export function createResponsesRuntime(options = {}) {
           result.calls = kept;
         }
 
+        // 还授权着、还有待办，但无进展预算已经用完：交付可恢复的阻塞原因。
+        // Codex 把未知 incomplete 原因当错误退出（exit 1），所以这里用正常
+        // completed + 正文，让用户看得懂、一句话就能恢复。
+        if (decision.action === 'block') {
+          // 支持 end_turn 的客户端（已用探针验证 codex 0.160.0 会据此在同一回合
+          // 再发一次请求）先走一轮由客户端发起的续跑；不支持的客户端（dsh 忽略
+          // end_turn）直接看到阻塞原因。两条路都由同一个跨请求预算收敛。
+          const graceful = codexClient && !ledger?.graceUsed;
+          if (graceful) {
+            turnLedger.noteGrace(turn.key);
+            ledger = turnLedger.read(turn.key);
+            grantedFollowUp = true;
+            debug(`Responses ${responseId} hands back with end_turn=false`);
+          } else {
+            result.content = joinVisible(result.content, decision.blocking);
+            turnLedger.noteBlocked(turn.key, decision.reason);
+            countContinuation({ blocked: 1 });
+          }
+        }
         if (decision.action === 'dispatch' && result.calls.length) {
           turnLedger.noteDispatch(turn.key, {
             callIds: result.calls.map((call) => `${call.name}\u0000${JSON.stringify(call.input ?? {})}`),
