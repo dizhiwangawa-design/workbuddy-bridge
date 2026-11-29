@@ -1895,10 +1895,12 @@ test('Responses 跳过上游不支持的托管工具而不是 400', async (t) =>
   });
   assert.equal(response.status, 200);
   const body = await response.json();
-  // 这一轮是「工具已声明、上游只回纯文本」：探测轮同样只拿到文本，桥接无法确证
-  // 完成，因此按 incomplete 收尾（与 Case 6 同一语义）。这里断言的重点是托管工具
-  // 被跳过、没有 400，而不是终态名称。
-  assert.equal(body.status, 'incomplete');
+  // 这一轮是「工具已声明、上游只回纯文本」。新契约下措辞不能单独决定"任务没做完"：
+  // 没有可信回合状态时不续跑、不用自定义 incomplete 原因吓退客户端，正常 completed
+  // 收尾（Codex 对未知 incomplete 原因会直接报错退出）。这里断言的重点仍是托管工具
+  // 被跳过、没有 400。
+  assert.equal(body.status, 'completed');
+  assert.equal(body.incomplete_details ?? null, null);
   assert.deepEqual(received[0].tools.map((tool) => tool.function.name), ['read']);
 
   const prepared = responses.prepareResponsesRequest({

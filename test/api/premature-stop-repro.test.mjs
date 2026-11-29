@@ -133,6 +133,15 @@ function parseDataFrames(raw) {
   return out;
 }
 
+/** 终态里给用户看的正文（Responses 形态）。 */
+function responseText(response) {
+  return (response?.output || [])
+    .filter((item) => item.type === 'message')
+    .flatMap((item) => item.content || [])
+    .map((part) => part.text || '')
+    .join('');
+}
+
 const OPENAI_TOOLS = [{
   type: 'function',
   function: {
@@ -878,7 +887,7 @@ test('Case 5 · Anthropic：续跑第二轮的正文必须照常流出，流与�
 // 救援救不出来时的终态：不能说 completed。
 // 判定条件是「进了救援且两轮都没有工具调用」，不是「第二轮正文为空」——
 // 第二轮最常见的形态是又一句预告，正文非空但 calls 依然为 0。
-test('Case 6 · Responses：续跑徒劳时终态必须是 incomplete，不得宣称 completed', async (t) => {
+test('Case 6 · Responses：续跑徒劳时交付可恢复的阻塞正文，终态是 completed', async (t) => {
   const recorder = makeRecorder();
   const { baseUrl } = await fixture(t, recorder.handler(alwaysAnnounceFrames));
 
@@ -899,27 +908,38 @@ test('Case 6 · Responses：续跑徒劳时终态必须是 incomplete，不得�
   });
 
   assert.equal(status, 200);
-  assert.equal(recorder.seen.length, 2, '必须真的尝试过一次救援');
+  assert.equal(recorder.seen.length, 2, '必须真的把一次续跑用掉');
 
   const events = parseDataFrames(raw);
   const terminal = events.findLast((event) => (
     event.type === 'response.completed' || event.type === 'response.incomplete'
   ));
   assert.ok(terminal, '必须有终态事件');
-  assert.equal(terminal.type, 'response.incomplete', '两轮都没救出工具调用时不得宣称完成');
-  assert.equal(terminal.response.status, 'incomplete');
-  assert.equal(terminal.response.incomplete_details?.reason, 'turn_cut_exhausted');
+  // 无进展预算耗尽 = 可恢复的阻塞交付，**不是** incomplete。Codex 会把未知的
+  // incomplete 原因当错误退出（实测 exit 1），所以阻塞必须走 completed + 正文。
+  assert.equal(terminal.type, 'response.completed', '预算耗尽也必须给出 completed 终态');
+  assert.equal(terminal.response.status, 'completed');
+  assert.ok(!terminal.response.incomplete_details, '不得再用 incomplete 原因收尾');
+  assert.ok(
+    !JSON.stringify(terminal.response).includes('turn_cut_exhausted'),
+    'turn_cut_exhausted 已废弃，不得再出现',
+  );
   assert.equal(
     terminal.response.output.filter((item) => item.type === 'function_call').length,
     0,
     '这一轮确实没有工具调用',
   );
+  // 用户必须看得懂为什么停：写清「尚未完成」并列出待办条目。
+  const text = responseText(terminal.response);
+  assert.match(text, /尚未完成/, `阻塞正文必须写清还差什么：${text}`);
+  assert.match(text, /还有未完成的步骤/, `阻塞正文必须给出待办条目：${text}`);
 });
 
 // ---------------------------------------------------------------- Case 7 / 8
 //
-// Codex 走 /v1/responses。判定不再只认措辞：刚跑完工具结果、这一轮零调用就收尾，
-// 结构上就说明它没干完。救援轮强制 tool_choice:'required'，并给出 DONE 逃逸口。
+// Codex 走 /v1/responses。判定不再只认措辞：本回合刚跑完工具结果、这一轮又零调用，
+// 结构上就说明它没干完，于是同回合续跑一轮。续跑轮**不**强制 tool_choice，也**不**
+// 注入任何桥接私有工具；「确实做完」由模型自己声明 final 表达。
 function quietThenToolFrames({ res, round }) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   if (round === 1) {
@@ -944,10 +964,15 @@ function quietThenToolFrames({ res, round }) {
   }) + 'data: [DONE]\n\n');
 }
 
-function quietThenDoneFrames({ res, round }) {
+// 新契约里「确实做完」只有一条证据：模型自己声明 final。没有探测轮、没有哨兵、
+// 没有 tool_choice:'required'——那三件套都已废弃。
+function finalDeclarationFrames({ res }) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.write(encodeSseEvent('message', {
-    choices: [{ index: 0, delta: { content: round === 1 ? '我把结果列在下面，你可以自己判断。' : 'DONE' } }],
+    choices: [{
+      index: 0,
+      delta: { content: '文档已对齐，最后一次门禁也通过了。<!--wb-turn {"state":"final"}-->' },
+    }],
   }));
   res.end(encodeSseEvent('message', {
     choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
@@ -961,7 +986,7 @@ const CODEX_INPUT = [
   { type: 'function_call_output', call_id: 'call_prev', output: 'ok' },
 ];
 
-test('Case 7 · Responses(Codex)：非宣布型叙述也要被结构性救援，且救援轮强制工具', async (t) => {
+test('Case 7 · Responses：非宣布型叙述也要被结构性续跑，续跑轮不再强制工具', async (t) => {
   const recorder = makeRecorder();
   const { baseUrl } = await fixture(t, recorder.handler(quietThenToolFrames));
 
@@ -973,8 +998,13 @@ test('Case 7 · Responses(Codex)：非宣布型叙述也要被结构性救援，
   });
 
   assert.equal(status, 200);
-  assert.equal(recorder.seen.length, 2, '工具轮后的纯叙述必须被救援，不能靠措辞表');
-  assert.equal(recorder.seen[1].body?.tool_choice, 'required', '救援轮必须强制工具调用');
+  assert.equal(recorder.seen.length, 2, '工具轮后的纯叙述必须靠结构事实续跑，不能靠措辞表');
+  // 续跑轮只补一条 system 的回合续跑指令：不强制工具、不注入哨兵。
+  assert.notEqual(recorder.seen[1].body?.tool_choice, 'required', '续跑轮不得强制 tool_choice');
+  assert.ok(
+    !JSON.stringify(recorder.seen[1].body ?? {}).includes('__wb_finish'),
+    '续跑轮不得注入 __wb_finish',
+  );
 
   const terminal = parseDataFrames(raw).findLast((event) => (
     event.type === 'response.completed' || event.type === 'response.incomplete'
@@ -988,9 +1018,9 @@ test('Case 7 · Responses(Codex)：非宣布型叙述也要被结构性救援，
   );
 });
 
-test('Case 8 · Responses(Codex)：回复 DONE 表示确实做完，终态 completed 且 DONE 不给用户看', async (t) => {
+test('Case 8 · Responses：显式声明 final 时只请求一轮、零调用收尾，哨兵与强制探测都不再出现', async (t) => {
   const recorder = makeRecorder();
-  const { baseUrl } = await fixture(t, recorder.handler(quietThenDoneFrames));
+  const { baseUrl } = await fixture(t, recorder.handler(finalDeclarationFrames));
 
   const { status, raw } = await postResponses(baseUrl, {
     model: 'deepseek-v4.1-flash',
@@ -1000,52 +1030,53 @@ test('Case 8 · Responses(Codex)：回复 DONE 表示确实做完，终态 compl
   });
 
   assert.equal(status, 200);
-  assert.equal(recorder.seen.length, 2);
-  // 探测轮必须同时具备两个条件：哨兵在场、且强制模型发出一个调用。
-  // 具名强制在本上游不可用（tool_choice 是 Go string），所以只能靠 required。
-  const retryBody = JSON.stringify(recorder.seen[1].body ?? {});
-  assert.match(retryBody, /__wb_finish/, '探测轮必须注入哨兵工具');
-  assert.equal(recorder.seen[1].body?.tool_choice, 'required', '探测轮必须强制调用');
-  assert.match(retryBody, /summary/, '哨兵必须带 summary 参数，否则正文会被吞成空');
+  assert.equal(recorder.seen.length, 1, '声明 final 之后不得再要探测轮');
+
+  // 旧契约的三件套：哨兵工具、tool_choice:'required'、探测轮。请求里出现
+  // 任何一个都是回退。
+  const sent = recorder.seen.map((round) => round.raw).join('\n');
+  assert.ok(!sent.includes('__wb_finish'), '不得再注入 __wb_finish');
+  assert.notEqual(recorder.seen[0].body?.tool_choice, 'required', '不得强制 tool_choice=required');
 
   const terminal = parseDataFrames(raw).findLast((event) => (
     event.type === 'response.completed' || event.type === 'response.incomplete'
   ));
-  assert.equal(terminal.type, 'response.completed', 'DONE 是诚实收尾，不是徒劳');
+  assert.equal(terminal.type, 'response.completed', '声明 final 是诚实收尾');
   assert.equal(terminal.response.status, 'completed');
-  const text = JSON.stringify(terminal.response.output);
+  assert.ok(!terminal.response.incomplete_details, '不得收成 incomplete');
+  assert.ok(
+    !JSON.stringify(terminal.response).includes('turn_cut_exhausted'),
+    'turn_cut_exhausted 已废弃，不得再出现',
+  );
+  assert.equal(
+    terminal.response.output.filter((item) => item.type === 'function_call').length,
+    0,
+    '零调用：不得下发任何可执行调用',
+  );
+  const text = responseText(terminal.response);
+  assert.match(text, /文档已对齐/, '第一轮正文必须保留');
+  assert.ok(!text.includes('wb-turn'), '状态声明必须从正文剥掉，用户不该看到元数据');
+});
 
 // ---------------------------------------------------------------- Case 9
 //
-// 探测轮拿到哨兵调用：这就是「确实做完了」的结构化证据。哨兵本身绝不能下发——
-// protocols/responses.js 会用具名原样渲染未知工具，漏出去就是一条客户端没声明过的调用。
-function quietThenSentinelFrames({ res, round }) {
+// 无进展预算耗尽时的用户可见结果：**不是** incomplete，而是一段看得懂的阻塞正文。
+// 声明过待办（working + steps）的回合，正文里必须出现那一条待办，用户一句话就能恢复。
+function workingThenQuietFrames({ res, round }) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
-  if (round === 1) {
-    res.write(encodeSseEvent('message', {
-      choices: [{ index: 0, delta: { content: '文档已对齐，现在做最后一次门禁。' } }],
-    }));
-    res.end(encodeSseEvent('message', {
-      choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-      usage: { prompt_tokens: 1100, completion_tokens: 20, total_tokens: 1120 },
-    }) + 'data: [DONE]\n\n');
-    return;
-  }
-  res.write(encodeSseEvent('message', {
-    choices: [{
-      index: 0,
-      delta: { tool_calls: [{ index: 0, id: 'call_fin', function: { name: '__wb_finish', arguments: '{"summary":"done"}' } }] },
-    }],
-  }));
+  const text = round === 1
+    ? '我把结果列在下面。<!--wb-turn {"state":"working","steps":[{"id":"s2","label":"补 Sync 路由集成测试"}]}-->'
+    : '还在核对，稍后继续。';
+  res.write(encodeSseEvent('message', { choices: [{ index: 0, delta: { content: text } }] }));
   res.end(encodeSseEvent('message', {
-    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
-    usage: { prompt_tokens: 1150, completion_tokens: 8, total_tokens: 1158 },
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1100, completion_tokens: 12, total_tokens: 1112 },
   }) + 'data: [DONE]\n\n');
 }
 
-test('Case 9 · Responses(Codex)：探测轮调用哨兵即确认完成，哨兵不得下发', async (t) => {
+test('Case 9 · Responses：预算耗尽时把声明的待办写进阻塞正文，终态仍是 completed', async (t) => {
   const recorder = makeRecorder();
-  const { baseUrl } = await fixture(t, recorder.handler(quietThenSentinelFrames));
+  const { baseUrl } = await fixture(t, recorder.handler(workingThenQuietFrames));
 
   const { status, raw } = await postResponses(baseUrl, {
     model: 'deepseek-v4.1-flash',
@@ -1055,20 +1086,21 @@ test('Case 9 · Responses(Codex)：探测轮调用哨兵即确认完成，哨兵
   });
 
   assert.equal(status, 200);
-  assert.equal(recorder.seen.length, 2, '短输出必须触发一次探测');
+  assert.equal(recorder.seen.length, 2, '有待办且本回合已有工具往返时必须续跑一次');
 
   const terminal = parseDataFrames(raw).findLast((event) => (
     event.type === 'response.completed' || event.type === 'response.incomplete'
   ));
-  assert.equal(terminal.type, 'response.completed', '哨兵调用 = 确认完成');
+  assert.equal(terminal.type, 'response.completed', '预算耗尽也要给出 completed 终态');
   assert.equal(terminal.response.status, 'completed');
-  assert.deepEqual(
-    terminal.response.output.filter((item) => item.type === 'function_call').map((item) => item.name),
-    [],
-    '哨兵调用绝不能下发给客户端',
+  assert.ok(!terminal.response.incomplete_details, '不得再用 incomplete 原因收尾');
+  assert.equal(
+    terminal.response.output.filter((item) => item.type === 'function_call').length,
+    0,
+    '零调用：没有任何调用可下发',
   );
-  assert.match(JSON.stringify(terminal.response.output), /最后一次门禁/, '第一轮正文必须保留');
-});
-  assert.ok(!/DONE/.test(text), 'DONE 标记不得下发给用户');
-  assert.match(text, /我把结果列在下面/, '第一轮的正文必须保留');
+  const text = responseText(terminal.response);
+  assert.match(text, /尚未完成/, `阻塞正文必须写清还差什么：${text}`);
+  assert.match(text, /补 Sync 路由集成测试/, `待办条目必须出现在正文里：${text}`);
+  assert.ok(!text.includes('wb-turn'), '状态声明必须从正文剥掉');
 });

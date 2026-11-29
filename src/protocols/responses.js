@@ -131,9 +131,10 @@ export function baseResponse({
   store = true,
   previousResponseId = null,
   request = null,
+  endTurn = undefined,
 }) {
   const requestBody = request?.body || {};
-  return {
+  const response = {
     id,
     object: 'response',
     created_at: createdAt,
@@ -167,7 +168,12 @@ export function baseResponse({
     metadata: requestBody.metadata && typeof requestBody.metadata === 'object'
       ? requestBody.metadata
       : {},
+    // 只在调用方显式给出时出现：end_turn=false 是"本回合没结束，请客户端再要
+    // 一轮"。codex 0.160.0 已用探针验证会据此在同一回合再发一次请求；
+    // dsh 0.2.1-rc.5 忽略该字段，因此只对 codex 下发。
+    ...(endTurn === false ? { end_turn: false } : {}),
   };
+  return response;
 }
 
 /**
@@ -748,6 +754,7 @@ export function completedResponseBody({
   store = false,
   previousResponseId = null,
   request = null,
+  endTurn = undefined,
 }) {
   // 续跑徒劳（两轮都没救出工具调用）不能说 completed：客户端会把「宣布了却没做」
   // 当成任务完成，用户再也收不到下文。
@@ -787,6 +794,7 @@ export function completedResponseBody({
     store,
     previousResponseId,
     request,
+    endTurn,
   });
 }
 
