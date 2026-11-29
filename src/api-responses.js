@@ -24,24 +24,30 @@ import { conservativeTokenEstimate } from './protocols/anthropic.js';
 import {
   continuationNudgeApplies,
   continuationNudgeMode,
+  detectAgentClient,
   responsesHasToolLoop,
 } from './continuation-nudge.js';
 import {
-  CONTINUATION_PROBE_PROMPT,
-  FINISH_TOOL_NAME,
+  CONTINUATION_RETRY_PROMPT,
   announcesCompletion,
   announcesNextStep,
+  awaitsConfirmation,
   continuationRetryEnabled,
-  finishToolDeclaration,
-  isDoneMarker,
-  splitSentinelCalls,
   mergeReasoning,
-  mergeToolCalls,
   mergeUsage,
-  shouldContinueTurn,
   stallDiagnostic,
   stripRepeatedPreamble,
 } from './continuation-retry.js';
+import {
+  CONTINUATION_INSTRUCTION_HEAD,
+  blockingMessage,
+  createTurnLedger,
+  decideTurn,
+  extractTurnDeclaration,
+  pendingActionsMessage,
+  turnToolRoundTrips,
+  userTurnOf,
+} from './turn-state.js';
 import {
   baseResponse,
   completedResponseBody,
@@ -99,6 +105,34 @@ function joinContinuationText(first, second) {
   // 中文句子直接接；英文/已有句末标点之间补一个空格，避免粘成一个词。
   const glue = /[。！？.!?;；:：\n]\s*$/.test(head) ? (head.trimEnd().endsWith('.') ? ' ' : '') : '';
   return `${head}${glue}${tail}`;
+}
+
+/**
+ * 会话身份：同一段用户文本在不同客户端会话里必须是不同回合。
+ *
+ * 只用内容做键会让两个互不相关的会话（相同的首条与末条 user 文本、相同下标）
+ * 共享一份台账，等待状态就会串台。客户端给什么就用什么，拿不到就退回纯内容键。
+ */
+function sessionScope(headers) {
+  if (!headers) return '';
+  const read = (name) => {
+    if (typeof headers.get === 'function') return String(headers.get(name) || '');
+    return String(headers[name] ?? headers[name.toLowerCase()] ?? '');
+  };
+  for (const name of ['session_id', 'x-session-id', 'x-codex-window-id', 'conversation_id']) {
+    const value = read(name).trim();
+    if (value) return value;
+  }
+  return '';
+}
+
+/** 把一段宿主生成的说明接在正文之后（换行分隔，不吞掉模型自己的收尾）。 */
+function joinVisible(content, addition) {
+  const head = String(content ?? '').trim();
+  const tail = String(addition ?? '').trim();
+  if (!tail) return content;
+  if (!head) return tail;
+  return `${head}\n\n${tail}`;
 }
 
 function appendResponseText(cache, delta) {
@@ -180,6 +214,14 @@ export function createResponsesRuntime(options = {}) {
   const store = options.store || options.cancelPersistence
     || createResponsesStore({ now });
   let retriedDeadLetters = false;
+
+  /**
+   * 回合台账：桥接自己持有「当前用户回合」。
+   *
+   * 这是唯一能放行"在同一用户回合继续"的地方。放在 runtime 上而不是单次请求里，
+   * 因为无进展预算必须跨请求累计——Codex 再发一次请求不等于有了进展。
+   */
+  const turnLedger = createTurnLedger({ now, maxNoProgress: 1 });
 
   /**
    * 记一次「回合被截停」的计数。
@@ -283,6 +325,9 @@ export function createResponsesRuntime(options = {}) {
     const config = parseOptions(rawConfig || {});
     const requestStarted = now();
     const responseId = `resp_${randomUUID().replaceAll('-', '')}`;
+    // end_turn=false 只在已用探针验证过的客户端上下发。codex 0.160.0 读到它会
+    // 在同一回合再发一次请求；dsh 0.2.1-rc.5 忽略它，所以对它下发只是噪音。
+    const codexClient = detectAgentClient({ headers: req?.headers || null, body }) === 'codex';
     const createdAt = Math.floor(now() / 1000);
     const controller = new AbortController();
     const writer = transport === 'http'
@@ -1556,89 +1601,149 @@ export function createResponsesRuntime(options = {}) {
 
         let result = settleRound();
 
-        // ---------------------------------------------------------------- 截停续跑
+        // ------------------------------------------------------------ 回合台账
         //
-        // 到这里 finish_reason/正文/工具调用都齐了。如果模型只宣布了下一步却没有发
-        // 工具调用，客户端会当作任务结束；判定层级能做的补救就是**再要一轮**。
-        // 判定刻意保守（见 continuation-retry.js）：宁可少续一次，也不误续——误续
-        // 会让用户永远收不到最终答复。
-        const continuation = shouldContinueTurn({
-          enabled: continuationRetryEnabled(config),
-          finishReason: result.finishReason,
-          toolsDeclared: prepared.toolsDeclared,
-          toolChoice: prepared.toolChoice,
-          callCount: result.calls.length,
-          content: result.content,
-          retries: continuationCount,
-          maxRetries: 1,
-          dsmlTruncated: result.dsmlTruncated === true,
-          // 探测模式：判定只看结构（上一轮是不是工具结果 / 这轮是不是短输出），
-          // 不再猜句子语义。Codex 的工具结果在 messages 里就是 role:'tool'。
-          prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
-          mode: 'probe',
-          visibleBytes: Buffer.byteLength(result.content || ''),
+        // 「有文字、零调用」这一种上游结尾对应两种完全不同的用户意图：已授权的
+        // 下一步还没做（要继续），或者到达用户选择点（必须停）。判据不能是末句
+        // 措辞——实测同一个上游帧只改末句标点就能翻转 10/10。这里读的是宿主持有的
+        // 回合状态：用户的授予范围、待办步骤、已执行过的往返、无进展预算。
+        let turn = userTurnOf(body, { scope: sessionScope(req?.headers) });
+        if (!turn.key && previousResponseId) {
+          turn = turnLedger.turnOfResponse(previousResponseId) || turn;
+        }
+        const roundTrips = turnToolRoundTrips(body, turn.userIndex);
+        // 本次请求的观测键：同一个请求状态只分派一次、只扣一次预算。
+        const inputItemCount = Array.isArray(body?.input) ? body.input.length : 0;
+        const requestKey = `${turn.userIndex}:${inputItemCount}:${roundTrips.completedIds.length}`;
+        // 选择点挂在会话上：用户会先追问再作答，追问会开新回合，选择点不能跟着丢。
+        const choice = turnLedger.observeConversation(turn.conversationKey, {
+          userText: turn.userText,
+          userIndex: turn.userIndex,
         });
-        let rescuedAsDone = false;
-        let sentinelUsed = false;
-        if (continuation.retry) {
-          continuationCount += 1;
-          countContinuation({ cut: 1 });
-          debug(`Responses ${responseId} turn cut after "${result.content.slice(-80)}"; retrying`);
-          const first = result;
-          // 第二轮从零累积，第一轮的产物先收进 first。
-          resetRound();
-          prepared.body.messages ??= [];
-          prepared.body.messages.push({
-            role: 'user',
-            content: CONTINUATION_PROBE_PROMPT,
-          });
-          // 探测轮给模型二选一：继续做，或调用哨兵表示真的做完了。
-          // 具名强制在本上游不可用（tool_choice 是 Go string，对象会 502），
-          // 只能用 required：它强制「发出某个调用」，不指定是哪一个。
-          const probeTools = prepared.body.tools ?? (prepared.body.tools = []);
-          if (!probeTools.some((tool) => tool?.function?.name === FINISH_TOOL_NAME)) {
-            probeTools.push(finishToolDeclaration());
+        let ledger = turnLedger.observe(turn.key, {
+          userText: turn.userText,
+          completedIds: roundTrips.completedIds,
+          inputItemCount,
+        });
+        if (turn.key && previousResponseId) turnLedger.bindResponse(previousResponseId, turn.key);
+
+        /** 把一轮的产物折进台账：剥掉状态声明，登记步骤与等待点。 */
+        function observeRound(value, declaration = undefined) {
+          const stripped = declaration === undefined
+            ? extractTurnDeclaration(value.content)
+            : { declaration, text: value.content };
+          value.content = stripped.text;
+          // 模型提出等待点 → 宿主登记到会话上。登记之后模型无权撤销，
+          // 只有针对该选择点的真实用户输入能解除。
+          if (stripped.declaration?.state === 'wait' && stripped.declaration.wait) {
+            turnLedger.registerChoice(turn.conversationKey, stripped.declaration.wait);
+            // 登记之后立刻把待确认动作**展示**给用户：只有展示过、被选中或确认的
+            // 工具名与参数才有下发资格，所以这一步是授权链的起点，不能省。
+            const listing = pendingActionsMessage(stripped.declaration.wait.actions);
+            if (listing) value.content = joinVisible(value.content, listing);
           }
-          // 裁决层只放行客户端声明的工具名（arbitrateToolCalls 的 allowedToolNames）。
-          // 哨兵是桥接注入的，不登记就会连同它的调用一起被丢掉——哨兵永远看不见。
-          prepared.toolNames?.add?.(FINISH_TOOL_NAME);
-          prepared.body.tool_choice = 'required';
-          countContinuation({ retried: 1 });
-          const outcome = await requestRound(prepared.body);
-          if (outcome === 'canceled') return await cancelPromise;
-          clearTimers();
-          const second = settleRound();
-          // 哨兵调用 = 真的做完了，必须吞掉（下发给客户端会变成一个未声明的工具）；
-          // DONE 文本是 required 没被执行时的兜底。
-          const { real: secondCalls, sentinel } = splitSentinelCalls(second.calls);
-          rescuedAsDone = sentinel.length > 0
-            || (!secondCalls.length && isDoneMarker(second.content));
-          // 两轮拼成一份终态：正文去重、推理接续、调用合并、token 累加。
-          result = {
-            content: joinContinuationText(first.content, rescuedAsDone ? '' : second.content),
-            reasoning: mergeReasoning(first.reasoning, second.reasoning),
-            calls: mergeToolCalls(first.calls, secondCalls, { requestId: responseId }),
-            callsComplete: first.callsComplete && second.callsComplete,
-            usage: mergeUsage(first.usage, second.usage),
-            finishReason: second.finishReason,
-          };
-          if (secondCalls.length) countContinuation({ rescued: 1 });
-          sentinelUsed = sentinel.length > 0;
+          return turnLedger.observe(turn.key, {
+            userText: turn.userText,
+            declaration: stripped.declaration,
+            completedIds: roundTrips.completedIds,
+            content: value.content,
+            inputItemCount,
+          });
+        }
+
+        /** 本轮判定。模型措辞只以「只能否决」的身份进入，放行只来自台账。 */
+        function decideFor(value) {
+          return decideTurn({
+            state: ledger,
+            callCount: value.calls.length,
+            callNames: value.calls.map((call) => call.name),
+            callSignatures: value.calls.map((call) => `${call.name}\u0000${JSON.stringify(call.input ?? {})}`),
+            denyPhrase: awaitsConfirmation(value.content) || announcesCompletion(value.content),
+            toolsDeclared: prepared.toolsDeclared,
+            hadToolProgress: roundTrips.completedIds.length > 0,
+            maxNoProgress: turnLedger.maxNoProgress,
+            // WB_CONTINUATION_RETRY=0 只关救援续跑；等待与去重是安全语义，不随它关。
+            rescueEnabled: continuationRetryEnabled(config),
+            envelopeTruncated: value.dsmlTruncated === true,
+            // 选择点优先于其他判据：发布前校验"选项 + 动作"。
+            pendingChoice: turnLedger.readChoice(turn.conversationKey),
+            callInputs: value.calls.map((call) => ({ name: call.name, input: call.input ?? {} })),
+            requestKey,
+          });
+        }
+
+        ledger = observeRound(result);
+        let decision = decideFor(result);
+        let sentinelUsed = false;
+        let continuationCount = 0;
+        // 是否是**本次请求**实际发放的一次性续跑宽限。end_turn=false 只能跟着它走：
+        // 跟着"回合里还有步骤"走会让 Codex 在收尾之后继续要请求，撞成无限续跑。
+        let grantedFollowUp = false;
+
+        // 等待与阻塞必须在**发布之前**落定：函数调用还没进终态，就不会有
+        // output_item.done 发给客户端，断线重放同样拿不到。报告与工具同批返回、
+        // 并行调用，都在这一个点上被拦。
+        if (decision.withhold === true) {
+          if (result.calls.length) {
+            debug(`Responses ${responseId} withheld ${result.calls.length} call(s): ${decision.reason}`);
+            countContinuation({ heldBack: result.calls.length });
+            result.calls = [];
+          }
+        }
+
+        // 上游答非所选：必须让用户看见"我没有执行它"，否则这一轮就是一片空白。
+        if (decision.choiceNote) {
+          result.content = joinVisible(result.content, decision.choiceNote);
+        }
+
+        // 桥接临时展示的待确认动作必须**先写进台账**，下一条确认才能与它绑定。
+        if (decision.recordShown?.length) {
+          turnLedger.recordShownPending(turn.conversationKey, decision.recordShown);
+        }
+
+        // 每次单项确认只下发一个与记录完全匹配的调用：多出来的同批调用全部丢弃。
+        if (Array.isArray(decision.keepSignatures)) {
+          // 一个确认只对应一个调用：同批里重复的同一个动作也只留一份。
+          const kept = [];
+          const seen = new Set();
+          for (const call of result.calls) {
+            const sig = `${call.name}\u0000${JSON.stringify(call.input ?? {})}`;
+            if (!decision.keepSignatures.includes(sig) || seen.has(sig)) continue;
+            seen.add(sig);
+            kept.push(call);
+          }
+          result.calls = kept;
+        }
+
+        if (decision.action === 'dispatch' && result.calls.length) {
+          turnLedger.noteDispatch(turn.key, {
+            callIds: result.calls.map((call) => `${call.name}\u0000${JSON.stringify(call.input ?? {})}`),
+            chosen: ledger?.wait ? [ledger.wait.choiceId] : [],
+            requestKey,
+          });
+          // 记在**选择点**上：同一确认、后续请求、重放都不得再下发第二次。
+          if (turnLedger.readChoice(turn.conversationKey)) {
+            turnLedger.noteChoiceDispatch(
+              turn.conversationKey,
+              result.calls.map((call) => `${call.name}\u0000${JSON.stringify(call.input ?? {})}`),
+            );
+          }
         }
         if (prepared.toolsDeclared) {
           debug(stallDiagnostic({
             proto: 'openai_responses',
             finishReason: result.finishReason,
-            retryReason: continuation.reason,
+            retryReason: decision.reason,
             visibleBytes: Buffer.byteLength(result.content || ''),
             callCount: result.calls.length,
             prevRole: prepared.body?.messages?.at(-1)?.role ?? null,
-            // 措辞判据降级为对比字段：只留档，不参与判定。
+            // 措辞判据只留档做对比，不参与判定。
             announce: announcesNextStep(result.content),
             completion: announcesCompletion(result.content),
             sentinel: sentinelUsed,
           }));
         }
+
         const finalBody = completedResponseBody({
           id: responseId,
           model: prepared.model,
@@ -1652,8 +1757,13 @@ export function createResponsesRuntime(options = {}) {
           finishReason: result.finishReason,
           requestedMax: prepared.requestedMax,
           actuallyLimited: result.usage.completion_tokens >= Number(prepared.maxOutputTokens),
-          // 进了救援却两轮都没拿到工具调用：这一轮不算完成。
-          turnCutExhausted: continuationCount > 0 && result.calls.length === 0 && !rescuedAsDone,
+          // 不再使用 turn_cut_exhausted：Codex 会把它当成未知 incomplete 原因
+          // 直接报错退出（实测 exit 1）。预算耗尽改由 blockingMessage 以正常
+          // completed + 正文交付，用户看得懂、能一句话恢复。
+          turnCutExhausted: false,
+          // 只有被探针验证支持该字段的客户端才下发。codex 0.160.0 读它决定是否
+          // 在同一回合再发一次请求；dsh 忽略它（实测仍是同一步）。
+          endTurn: grantedFollowUp && codexClient ? false : undefined,
           previousResponseId,
           request: prepared,
         });
