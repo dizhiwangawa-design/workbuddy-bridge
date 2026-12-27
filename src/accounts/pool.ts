@@ -35,7 +35,7 @@ export {
   markPoolDirty,
   savePool,
 } from './pool-store.ts';
-export { acquire, beginLease, beginTask, createLeaseAcquirer, endTask, withAccountLease } from './lease.ts';
+export { acquire, beginLease, beginTask, createLeaseAcquirer, endTask, waitForBusyAccount, withAccountLease } from './lease.ts';
 export type {
   AccountAcquireOptions,
   AccountAcquireResult,

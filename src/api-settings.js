@@ -23,6 +23,11 @@ const BOOLEAN_FIELDS = [
   'trustProxy',
 ];
 
+/** 允许 0 的整数字段：0 是一个有意义的取值，不是缺失值。 */
+const NON_NEGATIVE_INTEGER_FIELDS = {
+  queueWaitMs: 60 * 1000,
+};
+
 const POSITIVE_INTEGER_FIELDS = {
   dsmlMaxBufferBytes: 64 * 1024 * 1024,
   firstByteTimeoutMs: 24 * 60 * 60 * 1000,
@@ -193,6 +198,15 @@ export function updateApiSettings(patch = {}) {
     const value = Number(patch[field]);
     if (!Number.isSafeInteger(value) || value <= 0 || value > maximum) {
       throw new Error(`${field} must be an integer between 1 and ${maximum}`);
+    }
+    next[field] = value;
+  }
+
+  for (const [field, maximum] of Object.entries(NON_NEGATIVE_INTEGER_FIELDS)) {
+    if (!Object.hasOwn(patch, field)) continue;
+    const value = Number(patch[field]);
+    if (!Number.isSafeInteger(value) || value < 0 || value > maximum) {
+      throw new Error(`${field} must be an integer between 0 and ${maximum}`);
     }
     next[field] = value;
   }

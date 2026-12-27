@@ -1748,6 +1748,10 @@ test('并发流不会突破账号 maxConcurrency，第二个请求在租约满�
       'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n' +
       'data: [DONE]\n\n',
     );
+  }, {
+    // 这个用例断言的是租约上限，不是排队策略：把等待钉成 0 保持「满了立刻失败」。
+    // 排队本身由下面三个专项用例覆盖。
+    config: { queueWaitMs: 0 },
   });
   pool.updateAccount('api-a', { maxConcurrency: 1 });
 
@@ -1782,6 +1786,160 @@ test('并发流不会突破账号 maxConcurrency，第二个请求在租约满�
   const { events } = await parseResponse(first);
   assert.equal(events.some((event) => event.event === 'message_stop'), true);
   assert.equal(inflight('api-a'), 0);
+});
+
+test('同账号租约满时排队等待，而不是立刻 503', async (t) => {
+  let releaseFirst;
+  const firstHeld = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let active = 0;
+  let maxActive = 0;
+  const { baseUrl } = await startFixture(t, async (_req, res) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    res.once('close', () => {
+      active -= 1;
+    });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"held"}}]}\n\n');
+    res.flushHeaders();
+    await firstHeld;
+    res.end(
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+      + 'data: [DONE]\n\n',
+    );
+  }, { config: { queueWaitMs: 2000 } });
+  pool.updateAccount('api-a', { maxConcurrency: 1 });
+
+  const first = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'first' }],
+      stream: true,
+    }),
+  });
+  assert.equal(first.status, 200);
+
+  // 第二个请求赶到时唯一租约还占着。不排队的话它会立刻 503；排队时它等租约。
+  const secondPending = fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'second' }],
+      stream: true,
+    }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  releaseFirst();
+
+  const second = await secondPending;
+  assert.equal(second.status, 200);
+  const { events } = await parseResponse(second);
+  assert.equal(events.some((event) => event.event === 'message_stop'), true);
+  // 排队不能突破并发上限：上游自始至终只看到一条流。
+  assert.equal(maxActive, 1);
+  assert.equal(inflight('api-a'), 0);
+});
+
+test('排队超过 queueWaitMs 后仍然返回 503 POOL_EMPTY', async (t) => {
+  const { baseUrl } = await startFixture(t, async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"held"}}]}\n\n');
+    res.flushHeaders();
+    // 不结束：整个断言窗口里租约都被占着。
+  }, { config: { queueWaitMs: 120 } });
+  pool.updateAccount('api-a', { maxConcurrency: 1 });
+
+  const first = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'first' }],
+      stream: true,
+    }),
+  });
+  assert.equal(first.status, 200);
+
+  const started = Date.now();
+  const second = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'second' }],
+      stream: true,
+    }),
+  });
+  const waited = Date.now() - started;
+  assert.equal(second.status, 503);
+  const body = await second.json();
+  assert.equal(body.type, 'error');
+  assert.equal(body.error.type, 'overloaded_error');
+  assert.match(body.error.message, /并发已满|没有可用账号/);
+  // 必须真的等过，而不是立刻失败。
+  assert.ok(waited >= 100, `gave up after ${waited}ms, expected to wait ~120ms`);
+});
+
+test('冷却账号与并发满混在一起时仍然会排队', async (t) => {
+  let releaseFirst;
+  const firstHeld = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  const { baseUrl } = await startFixture(t, async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"held"}}]}\n\n');
+    res.flushHeaders();
+    await firstHeld;
+    res.end(
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+      + 'data: [DONE]\n\n',
+    );
+  }, { config: { queueWaitMs: 2000 }, accountNames: ['api-a', 'api-cooling'] });
+  pool.updateAccount('api-a', { maxConcurrency: 1 });
+  pool.updateAccount('api-cooling', { maxConcurrency: 1 });
+  // 冷却号永远不解封，所以「等待没意义」是错误结论：忙的那个号会自己空出来。
+  const cooling = pool.loadPool();
+  cooling.accounts['api-cooling'].cooldowns = {
+    'deepseek-v4.1-flash': { until: Date.now() + 60_000, failures: 1 },
+  };
+  pool.savePool(cooling);
+
+  const first = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'first' }],
+      stream: true,
+    }),
+  });
+  assert.equal(first.status, 200);
+
+  const secondPending = fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 64,
+      messages: [{ role: 'user', content: 'second' }],
+      stream: true,
+    }),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  releaseFirst();
+
+  const second = await secondPending;
+  assert.equal(second.status, 200);
 });
 
 test('结构化工具参数截断且无 DSML fallback 时失败关闭', async (t) => {

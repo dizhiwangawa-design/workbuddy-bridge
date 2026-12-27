@@ -39,6 +39,8 @@ test('API 兼容默认开启 Anthropic，并保留 OpenAI 关闭', async () => {
   assert.equal(config.firstByteTimeoutMs, 60000);
   assert.equal(config.idleTimeoutMs, 120000);
   assert.equal(config.finishGraceMs, 2000);
+  // 0 是合法值（"不排队，立刻 503"），默认值必须大于 0。
+  assert.equal(config.queueWaitMs, 5000);
   assert.equal(config.totalTimeoutMs, 600000);
 
   await withServer(async (baseUrl) => {
@@ -228,6 +230,7 @@ test('管理 API 校验令牌并按白名单更新配置', async () => {
     assert.equal(body.firstByteTimeoutMs, 12000);
     assert.equal(body.idleTimeoutMs, 34000);
     assert.equal(body.finishGraceMs, 1500);
+    assert.equal(body.queueWaitMs, 5000);
     assert.equal(body.totalTimeoutMs, 45000);
     assert.equal(body.timeoutMs, 12345);
     assert.equal(body.keys.some((item) => item.id === 'injected'), false);
@@ -247,6 +250,27 @@ test('管理 API 校验令牌并按白名单更新配置', async () => {
     });
     assert.equal(removed.status, 200);
     assert.equal((await removed.json()).deleted, true);
+
+    // queueWaitMs 是唯一允许 0 的时长字段：0 表示"不排队，立刻 503"。
+    for (const [label, value, expected] of [
+      ['0 accepted', 0, 200],
+      ['negative rejected', -1, 400],
+      ['above maximum rejected', 60_001, 400],
+    ]) {
+      const response = await fetch(`${baseUrl}/api/api-compat`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ queueWaitMs: value }),
+      });
+      assert.equal(response.status, expected, label);
+      if (expected === 200) assert.equal((await response.json()).queueWaitMs, value, label);
+    }
+    // 恢复默认值，避免断言泄漏到后续用例。
+    await fetch(`${baseUrl}/api/api-compat`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ queueWaitMs: 5000 }),
+    });
 
     const reset = await fetch(`${baseUrl}/api/api-compat/keys/reset`, {
       method: 'POST',

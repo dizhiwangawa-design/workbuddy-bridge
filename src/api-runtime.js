@@ -51,6 +51,7 @@ import {
   loadPool,
   markPoolDirty,
   pickAccount,
+  waitForBusyAccount,
 } from './pool.js';
 import { recordContinuation } from './stats.js';
 import { createUpstreamClient } from './upstream-client.js';
@@ -1558,10 +1559,17 @@ export function createAnthropicRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const { lease, reason } = acquireAccount({
-        exclude: tried,
-        model: normalized.requestBody.model,
-      });
+      let acquired = acquireAccount({ exclude: tried, model: normalized.requestBody.model });
+      // 并发满时排队等一会儿；冷却/未登录不会因为等待而变好。
+      // 有号的常规路径不进这个分支，因此不会多让出一个微任务（中断监听是在
+      // 进入执行阶段后才注册的，多一次 await 就会漏掉它）。
+      if (!acquired.lease && acquired.retryableNow) {
+        acquired = await waitForBusyAccount(acquireAccount, {
+          exclude: tried,
+          model: normalized.requestBody.model,
+        }, { initial: acquired, queueWaitMs: config?.queueWaitMs });
+      }
+      const { lease, reason } = acquired;
       if (!lease) {
         if (!tried.length) {
           throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
@@ -2640,7 +2648,14 @@ export function createOpenAIRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const { lease, reason } = acquireAccount({ exclude: tried, model: normalized.model });
+      let acquired = acquireAccount({ exclude: tried, model: normalized.model });
+      if (!acquired.lease && acquired.retryableNow) {
+        acquired = await waitForBusyAccount(acquireAccount, {
+          exclude: tried,
+          model: normalized.model,
+        }, { initial: acquired, queueWaitMs: config?.queueWaitMs });
+      }
+      const { lease, reason } = acquired;
       if (!lease) {
         if (!tried.length) {
           throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
