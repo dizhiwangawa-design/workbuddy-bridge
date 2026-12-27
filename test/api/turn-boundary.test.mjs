@@ -682,7 +682,7 @@ test('I 四步连续工具：每步执行一次，新工具结果重置预算，
 //
 // 等待状态在「重连 / 进程重启 / 过期」三种情况下各是什么行为。
 // 台账是内存态，所以这三条必须钉成契约，而不是靠读者猜。
-const { createTurnLedger, decideTurn } = await import('../../src/turn-state.js');
+const { createTurnLedger, decideTurn } = await import('../../src/turn/index.ts');
 
 test('J 等待状态的三种生命周期：重连保留、重启丢失、过期解除', () => {
   let clock = 1_000_000;

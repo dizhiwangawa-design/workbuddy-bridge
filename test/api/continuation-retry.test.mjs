@@ -51,7 +51,7 @@ function createAccount(name) {
   pool.updateAccount(name, { enabled: true, maxConcurrency: 1 });
 }
 
-async function fixture(t, handler, { config = {}, account = 'continuation-offline' } = {}) {
+async function fixture(t, handler, { config = {}, account = 'continuation-offline', runtimeOptions = {} } = {}) {
   createAccount(account);
   for (const name of Object.keys(pool.loadPool().accounts)) {
     pool.updateAccount(name, { enabled: name === account, maxConcurrency: 1 });
@@ -89,6 +89,7 @@ async function fixture(t, handler, { config = {}, account = 'continuation-offlin
       responsesRuntime: createResponsesRuntime({
         upstreamClient,
         store: responsesStore,
+        ...runtimeOptions,
       }),
     },
   });
@@ -171,7 +172,7 @@ const TOOLS = [{
  * 续跑的唯一合法入口：**同一用户回合里已经发生过工具往返**。
  *
  * 新契约把「末句措辞」从判据降级成「只能否决」，放行只来自宿主持有的回合台账
- * （src/turn-state.js）。所以这些守机械行为的用例必须先把台账喂成「本回合有往返」：
+ * （src/turn/）。所以这些守机械行为的用例必须先把台账喂成「本回合有往返」：
  * 最后一条 user 之后的 function_call + 配对 function_call_output，就是台账里
  * hadToolProgress 的事实来源。input 仍是一份普通的历史，改动只发生在触发条件上。
  */
@@ -272,6 +273,118 @@ test('续跑会把新一轮的工具调用接在同一份响应里，且不重�
   // 同一句话不应该在终态里出现两次
   const occurrences = text.split('接下来我会补 Sync 路由').length - 1;
   assert.ok(occurrences <= 1, `说明文字重复了 ${occurrences} 次`);
+});
+
+const WAIT_DECLARATION = '<!--wb-turn {"state":"wait","choice":"c1","options":["A","B"],'
+  + '"actions":{"B":{"tool":"exec_command","args":{"cmd":"ls"}}}}-->';
+
+/**
+ * 续跑轮的产物必须走**同一套**回合观测（observeRound）：剥声明、登记选择点、
+ * 展示待确认动作、按同一个观测键推进预算。这里单独再写一遍是最容易漏项的地方，
+ * 漏掉的就是「展示」与「登记」——前者让用户看不见要批准什么，后者让下一句
+ * 追问把等待当成不存在。
+ */
+test('续跑轮声明的等待点同样要把待确认动作展示给用户', async (t) => {
+  let requests = 0;
+  const { baseUrl } = await fixture(t, async (req, res) => {
+    for await (const chunk of req);
+    requests += 1;
+    if (requests === 1) {
+      textSse(res, '接下来我会补 Sync 路由。');
+      return;
+    }
+    textSse(res, `这一步需要你决定。${WAIT_DECLARATION}`);
+  });
+
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
+  const completed = finalResponse(raw);
+  const text = outputText(completed);
+
+  assert.equal(requests, 2);
+  assert.match(text, /下面是要执行的具体动作/, '续跑轮声明的等待点必须展示待确认动作');
+  assert.match(text, /exec_command/, '展示里要写清具体工具，实际：' + text);
+  assert.ok(!text.includes('wb-turn'), '状态声明必须从正文剥掉');
+  assert.equal(
+    (completed?.output || []).filter((item) => item.type === 'function_call').length,
+    0,
+    '等待点不得下发任何调用',
+  );
+});
+
+test('续跑轮登记的选择点在追问之后仍然拦住调用，并把动作再摆一次', async (t) => {
+  let requests = 0;
+  const { baseUrl } = await fixture(t, async (req, res) => {
+    for await (const chunk of req);
+    requests += 1;
+    if (requests === 1) {
+      textSse(res, '接下来我会补 Sync 路由。');
+      return;
+    }
+    if (requests === 2) {
+      textSse(res, `这一步需要你决定。${WAIT_DECLARATION}`);
+      return;
+    }
+    // 用户只是追问，上游却直接给出了动作：没有登记选择点的桥接会把它执行掉。
+    toolSse(res, { id: 'call_b', name: 'exec_command', args: '{"cmd":"ls"}' });
+  });
+
+  const first = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
+  assert.equal(finalResponse(first.raw)?.status, 'completed');
+
+  const second = await post(baseUrl, {
+    input: [
+      ...inputAfterToolRound('补 Sync 路由'),
+      { role: 'user', content: 'B 有什么风险？' },
+    ],
+  });
+  const completed = finalResponse(second.raw);
+  const text = outputText(completed);
+
+  assert.equal(requests, 3);
+  assert.equal(
+    (completed?.output || []).filter((item) => item.type === 'function_call').length,
+    0,
+    '选择点没被回答时一个调用也不许分派',
+  );
+  assert.match(text, /下面是要执行的具体动作/, '追问时要把待确认动作再摆一次');
+});
+
+
+test('一次请求内的续跑复用同一个租约：只占位一次、只结算一次', async (t) => {
+  let requests = 0;
+  const acquired = [];
+  const released = [];
+  const { baseUrl } = await fixture(t, async (req, res) => {
+    for await (const chunk of req);
+    requests += 1;
+    if (requests === 1) {
+      textSse(res, '接下来我会补 Sync 路由。');
+      return;
+    }
+    toolSse(res);
+  }, {
+    runtimeOptions: {
+      acquire: (input) => {
+        const result = pool.acquire(input);
+        if (result.lease) {
+          acquired.push(result.lease.account);
+          const original = result.lease.release.bind(result.lease);
+          result.lease.release = (value) => {
+            released.push(value?.code || 'OK');
+            return original(value);
+          };
+        }
+        return result;
+      },
+    },
+  });
+
+  const { raw } = await post(baseUrl, { input: inputAfterToolRound('补 Sync 路由') });
+  const completed = finalResponse(raw);
+  assert.equal(completed?.status, 'completed');
+  assert.equal(requests, 2, '续跑要真的再要一轮上游');
+  assert.equal(acquired.length, 1, '同一请求的两轮采样必须复用同一个租约');
+  assert.equal(released.length, 1, '同一请求只结算一次');
 });
 
 test('真正的最终总结：显式声明 final 时只请求一轮、零调用收尾', async (t) => {

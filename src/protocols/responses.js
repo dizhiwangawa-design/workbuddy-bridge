@@ -748,6 +748,7 @@ export function completedResponseBody({
   finishReason = 'stop',
   requestedMax = false,
   actuallyLimited = false,
+  incompleteReason = null,
   canceled = false,
   turnCutExhausted = false,
   error = null,
@@ -762,6 +763,9 @@ export function completedResponseBody({
   if (error) status = 'failed';
   else if (canceled) status = 'incomplete';
   else if (turnCutExhausted) status = 'incomplete';
+  // 判定已经确认这一轮是**被截断的终态**（普通长度截断）：它和被取消、被预算中断
+  // 一样，不能报 completed——客户端会把半截正文当成完整交付（R7）。
+  else if (incompleteReason) status = 'incomplete';
   else if (finishReason === 'length') status = 'incomplete';
   const current = outputForResult({
     reasoning,
@@ -774,9 +778,13 @@ export function completedResponseBody({
     ? { reason: 'canceled' }
     : turnCutExhausted
       ? { reason: 'turn_cut_exhausted' }
-      : finishReason === 'length'
-        ? { reason: requestedMax && actuallyLimited ? 'max_output_tokens' : UPSTREAM_LENGTH_LIMIT }
-        : null;
+      // 判定给出的原因优先于按 finishReason 的推导：有些上游不报 usage，
+      // actuallyLimited 会恒假，只靠推导就会把一次真的上限截断降级成上游原因。
+      : incompleteReason
+        ? { reason: String(incompleteReason) }
+        : finishReason === 'length'
+          ? { reason: requestedMax && actuallyLimited ? 'max_output_tokens' : UPSTREAM_LENGTH_LIMIT }
+          : null;
   return baseResponse({
     id,
     model,

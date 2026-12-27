@@ -261,8 +261,14 @@ export function createHttpEventWriter(res, {
     // Check the next payload before it enters the socket queue. A stalled
     // socket can expose only a small writableLength while its peer has
     // already accepted megabytes of pending data.
+    //
+    // writableLength already contains the bytes queued here whose write
+    // callback has not fired yet, which is exactly what pendingBytes tracks.
+    // Adding the two counts those bytes twice and halves the real budget.
+    // Use the larger of the two as the in-flight peak so a stalled client
+    // still aborts at hardBytes instead of hardBytes / 2.
     if (
-      Number(res.writableLength || 0) + pendingBytes + length
+      Math.max(Number(res.writableLength || 0), pendingBytes) + length
       > Number(hardBytes)
     ) {
       observe(true);
