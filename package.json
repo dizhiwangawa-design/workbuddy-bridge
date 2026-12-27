@@ -5,28 +5,33 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "workbuddy-bridge": "bin/wb.js",
-    "wb": "bin/wb.js"
+    "workbuddy-bridge": "dist/bin/wb.js",
+    "wb": "dist/bin/wb.js"
   },
-  "main": "src/server.js",
+  "main": "dist/src/server.js",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dizhiwangawa-design/workbuddy-bridge.git"
   },
   "files": [
-    "bin",
-    "src",
-    "README.md"
+    "dist",
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.18"
   },
   "scripts": {
     "start": "node bin/wb.js serve",
     "login": "node bin/wb.js login",
     "install-agents": "node bin/wb.js install",
     "doctor": "node bin/wb.js doctor",
-    "test": "node test/run.mjs && node test/api/run.mjs",
+    "build": "node scripts/build-package.mjs",
+    "test:package": "node test/package/package.test.mjs",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run build && npm run test:package",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run typecheck && node test/run.mjs && node test/api/run.mjs",
     "test:api": "node test/api/run.mjs",
     "test:live": "node test/live/anthropic-live.mjs",
     "test:live:openai": "node test/live/openai-live.mjs",
@@ -38,6 +43,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "better-sqlite3": "^13.2.0",
     "qrcode": "^1.5.4"
   },
   "keywords": [
@@ -54,8 +60,10 @@
     "opencode"
   ],
   "devDependencies": {
-    "@anthropic-ai/sdk": "^1.6.0",
+    "@anthropic-ai/sdk": "^1.17.0",
+    "@types/node": "^24.19.5",
     "openai": "^7.53.0",
+    "typescript": "^5.9.3",
     "ws": "^8.22.1"
   }
 }

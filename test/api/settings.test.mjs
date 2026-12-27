@@ -169,6 +169,23 @@ test('重置客户端 Key 会撤销全部旧 Key 并只保留一份新摘要', (
   assert.equal(JSON.stringify(reset).includes(settings.getApiSettings().keys[0].hash), false);
 });
 
+test('积分基址与聊天/签到地址一样拒绝内网和非法协议', () => {
+  assert.throws(
+    () => settings.updateApiSettings({ creditsBaseUrl: 'http://127.0.0.1:9' }),
+    /不能指向本机或内网地址/,
+  );
+  assert.throws(
+    () => settings.updateApiSettings({ creditsBaseUrl: 'file:///etc/passwd' }),
+    /creditsBaseUrl must use http or https/,
+  );
+  assert.throws(
+    () => settings.updateApiSettings({ checkinBaseUrl: 'http://127.0.0.1:9' }),
+    /不能指向本机或内网地址/,
+  );
+  const saved = settings.updateApiSettings({ creditsBaseUrl: 'https://credits.example.test/' });
+  assert.equal(saved.creditsBaseUrl, 'https://credits.example.test');
+});
+
 test('管理 API 校验令牌并按白名单更新配置', async () => {
   await withServer(async (baseUrl) => {
     const denied = await fetch(`${baseUrl}/api/api-compat`);

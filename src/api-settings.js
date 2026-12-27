@@ -16,6 +16,7 @@ const BOOLEAN_FIELDS = [
   'responsesPersistence',
   'responsesNudge',
   'continuationNudge',
+  'continuationRetry',
   'channelSanitize',
   'requireApiKey',
   'remoteRequireKey',
@@ -153,6 +154,24 @@ export function updateApiSettings(patch = {}) {
     }
     assertUpstreamHost(url);
     next.upstreamBaseUrl = value.replace(/\/+$/, '');
+  }
+
+  // 积分与签到共用 www.workbuddy.cn 的 billing 主机，但允许独立覆盖；
+  // 与 checkinBaseUrl 同样携带 accessToken，必须走同一套主机校验。
+  for (const field of ['checkinBaseUrl', 'creditsBaseUrl']) {
+    if (!Object.hasOwn(patch, field)) continue;
+    const value = String(patch[field] || '').trim();
+    let url;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error(`${field} must be a valid URL`);
+    }
+    if (!['http:', 'https:'].includes(url.protocol)) {
+      throw new Error(`${field} must use http or https`);
+    }
+    assertUpstreamHost(url);
+    next[field] = value.replace(/\/+$/, '');
   }
 
   if (Object.hasOwn(patch, 'defaultModel')) {

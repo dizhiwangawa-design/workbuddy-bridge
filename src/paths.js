@@ -70,6 +70,7 @@ export function defaultConfig() {
       responsesPersistence: true,
       responsesNudge: false,
       continuationNudge: true,
+      continuationRetry: true,
       channelSanitize: true,
       requireApiKey: false,
       remoteRequireKey: true,
@@ -80,6 +81,8 @@ export function defaultConfig() {
       finishGraceMs: 2000,
       totalTimeoutMs: 600000,
       upstreamBaseUrl: 'https://copilot.tencent.com',
+      // 签到打的是 billing 端点，与聊天上游不同源，因此单独一项
+      checkinBaseUrl: 'https://www.workbuddy.cn',
       defaultModel: 'deepseek-v4.1-flash',
       timeoutMs: 900000,
       keys: [],
@@ -100,7 +103,8 @@ export function readJson(file, fallback) {
 export function writeJson(file, data, mode = 0o600) {
   ensureDir(path.dirname(file));
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode });
+  // 紧凑格式：这是配置文件，没人读它的缩进；每次合并落盘都是同步写，直接阻塞事件循环。
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode });
   fs.renameSync(tmp, file);
   try {
     fs.chmodSync(file, mode);

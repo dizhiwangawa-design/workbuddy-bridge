@@ -17,6 +17,7 @@ import {
   removeAccount,
 } from '../src/accounts.js';
 import { loadConfig, saveConfig, BRIDGE_HOME, ensureBridgeDirs } from '../src/paths.js';
+import { runCheckin, checkinBaseUrl } from '../src/checkin/index.ts';
 
 const VERSION = '0.4.0';
 
@@ -65,6 +66,11 @@ ${C.bold('用法')}
   wb pool weight <名字> <1-20>       调整权重，越高分到的任务越多
   wb pool reset <名字>               清除冷却与失败计数
   wb pool test <名字>                发一条最小请求，确认这个号真的能用
+
+  wb checkin [--account <名字>] [--no-claim] [--concurrency <1-8>]
+      多账号一键签到：先查活动状态，未领则领取当日积分并打印到账明细。
+      默认处理号池里的全部账号；--no-claim 只查状态不领取。签到不占号池租约、
+      不参与调度，单个号失败不影响其余账号。
 
   wb admin [--port 7667] [--host 0.0.0.0]
       打开可视化管理界面（账号卡片、额度、负载、扫码登录、OpenAI / Anthropic
@@ -296,6 +302,44 @@ function num(n) {
 function ms(v) {
   if (!v) return '—';
   return v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`;
+}
+
+/** 签到：一条命令把号池里所有账号的当日积分领掉。 */
+async function cmdCheckin(values, positionals) {
+  const only = values.account || positionals[0];
+  const claim = values['no-claim'] !== true && values.claim !== false;
+  process.stdout.write(C.dim(`签到中${only ? ' · ' + only : ' · 全部账号'}（${checkinBaseUrl()}）…`));
+  const result = await runCheckin({
+    accounts: only ? [String(only)] : undefined,
+    claim,
+    concurrency: values.concurrency ? Number(values.concurrency) : undefined,
+  });
+  process.stdout.write('\r' + ' '.repeat(56) + '\r');
+
+  const label = {
+    claimed: C.green('已领取'),
+    already_claimed: C.dim('今日已领'),
+    preview: C.cyan('未领取'),
+    not_eligible: C.yellow('不满足资格'),
+    event_ended: C.yellow('活动已结束'),
+    inactive: C.dim('活动未开放'),
+    auth_required: C.red('未登录/凭证失效'),
+    unsupported_account: C.dim('企业账号不支持'),
+    failed: C.red('失败'),
+  };
+  console.log(
+    C.bold(
+      `\n签到 · 领取 ${result.summary.claimed} · 今日已领 ${result.summary.already} · ` +
+        `失败 ${result.summary.failed} · 共 +${result.summary.credit} 积分 · ${ms(result.ms)}\n`,
+    ),
+  );
+  for (const a of result.accounts) {
+    const credit = a.credit ? C.green(` +${a.credit}`) : '';
+    const streak = a.streakDays ? C.dim(` · 连续 ${a.streakDays} 天`) : '';
+    const why = a.message ? C.dim(`（${a.message}）`) : '';
+    console.log(`  ${a.ok ? C.green('✓') : C.red('✗')} ${a.account} · ${label[a.outcome] || a.outcome}${credit}${streak}${why}`);
+  }
+  console.log('');
 }
 
 async function cmdPool(values, positionals) {
@@ -544,9 +588,15 @@ async function main() {
   let positionals = [];
   // parseArgs 不支持 --no-xxx 取反写法，这里手工剥掉
   let noQr = false;
+  let noClaim = false;
   const cleaned = argv.slice(1).filter((a) => {
     if (a === '--no-qr') {
       noQr = true;
+      return false;
+    }
+    // 与 --no-qr 同理：parseArgs 不认识 --no-xxx 取反写法
+    if (a === '--no-claim') {
+      noClaim = true;
       return false;
     }
     return true;
@@ -558,6 +608,7 @@ async function main() {
     positionals = parsed.positionals;
   }
   if (noQr) values.qr = false;
+  if (noClaim) values['no-claim'] = true;
 
   if (values.version || cmd === '-v' || cmd === '--version') {
     console.log(VERSION);
@@ -579,6 +630,8 @@ async function main() {
       return cmdAccounts(values, positionals);
     case 'pool':
       return cmdPool(values, positionals);
+    case 'checkin':
+      return cmdCheckin(values, positionals);
     case 'admin':
       return cmdAdmin(values);
     case 'export':

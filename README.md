@@ -6,7 +6,7 @@
 > Claude Code / DeepSeek Harness / Codex / Cursor / OpenCode / Windsurf / Gemini CLI / Cline 通用。
 >
 > 扫码登录一次，MCP 任务与 API 请求共享同一套账号池和客户端 Key；API 直连
-> WorkBuddy 上游，不启动 CLI。运行时要求 Node.js `>=22.13`（Responses 持久化使用内置
+> WorkBuddy 上游，不启动 CLI。运行时要求 Node.js `>=22.18`（Responses 持久化使用内置
 > SQLite）。
 
 ![管理页：用量看板、账号池与 API 兼容配置](assets/pool-dashboard.png)
@@ -58,6 +58,8 @@ Windsurf、Cursor 这些客户端各有各的 MCP 生态，官方没有提供「
 ```
 
 MCP 路径继续使用 CLI，因此登录、文件写入和工具执行语义与 WorkBuddy 本体一致。API 路径使用登录后保存在隔离账号目录中的凭据，直接请求 WorkBuddy 上游；只对已知通道签名做兼容清洗，不复用 reverse-proxy 的 GPL 源码。API 与 MCP 的账号并发、成功率和 token 记账进入同一号池。
+
+代码层面是模块化单体：一个进程、一套部署，内部按职责划边界。用户回合（授权、待办、选择点、续跑预算）已经收进 `src/turn/`，由 `controller.ts` 固定“观察 → 判定 → 提交”的顺序；`decision.ts` 是不碰网络与连接的纯函数。模块清单、依赖方向与后续拆分路线见 [docs/architecture.md](docs/architecture.md)。开发时 TypeScript 由 Node 原生剥类型直接运行（≥ 22.18），不需要构建；发布包走 `npm run build` 产出 `dist/`，见[开发](#开发)一节的「发布包的构建与验证」。`npm run typecheck` 做严格类型检查。
 
 ## 快速开始
 
@@ -194,43 +196,17 @@ if (toolUse) {
 
 ### 回合续跑约束
 
-codex 和 dsh 这类客户端把「这一轮没有发出工具调用」当作任务结束。模型只要在回合
-末尾写一句「先停掉测试：」，客户端就判定完成、把控制权交回用户，用户必须手动打
-「继续」才能往下走。这跟具体模型无关，三条协议都会遇到。
+部分客户端把“零工具调用”当作交还控制权。模型在长任务中只报进度就停止时，用户可能需要手动催促。但用户要求先看报告、再决定下一步时，同样的停止是正确行为。
 
-桥接因此对**带工具**的请求在**消息列表末尾**补一条 system 约束，要求未完成时继续
-发工具调用。三条路径共用同一份文本（`src/continuation-nudge.js`）：
-
-- Responses（`/v1/responses`）：codex 的 `wire_api = "responses"` 和 dsh 的
-  `api: openai-responses` 都走这条
-- Chat Completions（`/v1/chat/completions`）
-- Anthropic Messages（`/v1/messages`）
-
-**位置为什么是末尾**：真实请求的尾部是工具往返（`function_call` / `tool_use`），
-不是 user。插在最后一条 user 之后等于把约束塞进历史中段，与这一轮要干嘛隔开。工具
-组此时已闭合，末尾追加不会破坏 assistant/tool 的相邻性；上游接受末尾 system。
-
-**生效范围**（`continuationNudgeMode`）：
+`src/continuation-nudge.js` 为 Responses、Chat Completions 和 Anthropic Messages 共享提示。请求带工具且未显式禁用工具时，在最后一条 user 后插入 system 约束，没有 user 时才追加到末尾。重复提示不会再次插入。
 
 | 模式 | 何时注入 |
 | --- | --- |
 | `off` | 永不（配置 `false` 或 `WB_CONTINUATION_NUDGE=0`） |
-| `auto`（默认） | 识别为编码 Agent，或历史里已有工具往返 |
-| `always` | 只要带工具就注入（`WB_CONTINUATION_NUDGE=1` 应急强制） |
+| `auto`（默认） | Responses；或识别为编码 Agent、已有工具往返的其他请求 |
+| `always` | 满足工具条件即注入（`WB_CONTINUATION_NUDGE=1`） |
 
-`auto` 的识别依据：codex 的 `originator: codex_exec` / `x-codex-*` 请求头 /
-`client_metadata` 里的 `x-codex-*` 键；dsh 的 `user-agent: pi (...)`。纯问答与其它
-客户端不再被污染。
-
-**不注入的两种例外**：不带工具的请求；`tool_choice` 为 `none`（客户端明确说这次别用
-工具，约束不能硬顶）。
-
-**约束文本要点**（共 5 条）：只有第 1 条是「必须调用工具」；第 2 条**允许一两句话
-说明进度**，只禁止「只写计划却不调用工具」——旧版禁止一切叙述，代价是过程完全不可
-见，出问题时看不出模型在做什么；第 4 条与客户端的 approval 策略解耦；第 5 条给补丁
-失败加了终止条件（同一处连续失败两次就改写，不无限重试）。
-
-同一条约束只插一次，重试和多轮拼装不会叠加。
+提示要求任务未完成时配合工具调用，允许简短说明进度，并请求模型用 `wb-turn` 声明工作中、等待选择或已交付。它不能代替用户确认。当前只有 Responses 解析这类声明；Responses 的流式增量会先经过有界过滤器，合法声明不会外发，未闭合的声明则按普通正文与终态一致交付。
 
 关闭方式三选一：管理页「回合续跑约束」开关、管理接口
 `PATCH /api/api-compat` 传 `{"continuationNudge": false}`、或环境变量
@@ -239,6 +215,41 @@ codex 和 dsh 这类客户端把「这一轮没有发出工具调用」当作任
 这是提示层约束，不是硬拦截：它降低模型提前收尾的概率，但不改变客户端「无工具调用
 即结束」的判定逻辑。真实客户端验证见 `test/live/codex-client-smoke.mjs` 与
 `test/live/dsh-client-smoke.mjs`。
+
+### 回合截停续跑（判定层）
+
+提示约束与自动救援是两个独立开关。以下描述 `fix/turn-boundary-ledger` 分支的行为。MCP 子任务不走这些 HTTP 采样逻辑。
+
+- **Responses**：根据进程内台账、用户输入、工具回执、模型声明及截断信息判断。单次请求内至多追加一次救援采样，复用租约与总截止时间，带回首轮 assistant 正文并追加 system 指令。输入和缓存 token 取两轮较大值，输出与推理 token 累加。无进展时可能返回阻塞说明，或给识别出的 Codex 客户端一次 `end_turn:false` 宽限。
+- **Chat / Messages**：仍由 `shouldContinueTurn` 判断结束原因、工具策略、末句和续跑次数，救援时追加 user 角色指令。没有 Responses 的跨请求台账，不能假定三种入口的等待行为相同。
+
+**Responses 已把自动推进限制为有界、可解释的动作。** 新工具 ID 必须匹配桥接实际发布过的调用且分类为 `received` 才可能形成进展，失败、未知、重复和无匹配回执都不能刷新额度；普通 `length` 保留为 `incomplete`，`tool_choice:none`、等待、重放和关闭救援时不会继续采样或发放客户端宽限；跨请求预算与一次性宽限也有固定上限。**这些规则的边界仍取决于客户端是否提供结构化失败回执和可靠执行证据，不能替代执行客户端自身的审批与幂等保护。** 详见[范围与回放](docs/turn-boundary-bridge-scope.md)。
+
+**可观测性**：`pool.series.continuation` 记 `CONTINUATION_KEYS` 里的 13 个累计值，
+另带按白名单归一化的 `withholdReasons`；`buildStats` 把它透出到
+`stats.continuation`——
+
+| 字段 | 含义 |
+| --- | --- |
+| `cut` | 判定为截停的次数 |
+| `retried` | 真的又发了一轮续跑请求的次数 |
+| `rescued` | 续跑后当轮拿到了工具调用的次数 |
+| `candidate` / `withheld` / `reserved` / `written` | 进入发布闸门的候选数、被扣留数、被白名单选择性保留的数、最终写入终态的数 |
+| `receiptMatched` / `progressVerified` | 能归属到已发布调用的回执数、其中真正验证了进展的数 |
+| `blocked` / `grace` | 以阻塞说明交付的次数、发放一次性客户端宽限的次数 |
+| `shadowDropped` / `versionConflict` | 影子队列饱和丢弃数、版本冲突数 |
+
+`rescued` 在 Responses 最终过滤前计数；是否真的发布要看 `candidate / withheld / written`。
+这些计数只记录结构和有限枚举，不写正文、参数或原始身份。
+
+**关闭方式（当前二选一）**：`PATCH /api/api-compat` 传
+`{"continuationRetry": false}`、或环境变量 `WB_CONTINUATION_RETRY=0`。环境变量作为
+应急开关优先于磁盘配置。默认开启。关闭后不再内部救援，也不发放桥接控制的 Codex 宽限；客户端仍可主动重发，重发请求继续受等待、去重和发布闸门约束。管理页目前只有「回合续跑约束」（提示层的
+`continuationNudge`）开关，判定层的 `continuationRetry` 还没有对应的界面开关，
+`stats.continuation` 也还没有在面板上展示。
+
+回归测试见 `test/api/turn-boundary.test.mjs`、`test/api/continuation-retry.test.mjs` 与
+`test/api/continuation-retry-unit.test.mjs`。用 `node scripts/replay-turn-progress.mjs` 可离线查看跨请求反例。
 
 ### Anthropic thinking
 
@@ -445,6 +456,11 @@ Responses 的持久化和可靠性规则：
   assistant 消息清成空串。截断处写 `…[bridge-truncated: N bytes]`；
   被截断的 `function_call.arguments` 会替换为合法 JSON
   `{"_bridge_truncated":true,"bytes":N,"preview":"…"}`，避免回放拿到坏参数。
+- **回合影子写入默认关闭，显式试点才开启。** 仅在 `responsesPersistence` 开启、
+  请求显式 `store:true` 且运行时开启试点（`turnShadow:true` 或环境变量
+  `WB_TURN_SHADOW=1`）时，正常收尾的回合投影才异步写入
+  `turn_shadow_snapshot`；队列限长、饱和丢弃、失败只告警，不参与请求判定，
+  也不保存正文、工具参数或原始签名。注入的 store 以自身的 `shadow` 门为准。
 - SQLite 事务写入预算 2 秒；数据库失败时才写独立 JSONL 死信，权限固定 `0600`，
   预写、`response_id` 幂等，进程启动只重试一次，成功保存后原子移除。普通 RST 或
   WS 断连在 SQLite 成功时不会虚报死信成功。
@@ -544,7 +560,7 @@ WorkBuddy 没有公开的额度查询接口，桥接只使用 CLI 或 API 实际
 
   面板 KPI 显示的是**解码速度**；首字延迟与端到端吞吐作为副行。只有后两者都观测不到时对应字段为
   `null`（而不是 0），避免把「没有样本」画成「速度是 0」
-- **费用**：优先用 CLI 返回的 `total_cost_usd`；没有就按 `WB_PRICE_IN` / `WB_PRICE_OUT` 估算；两者都没配时显示未上报计价，不猜
+- **官方积分**：管理页通过官方积分接口显示各账号的可用积分、最近用量、过期与刷新时间；每 30 秒刷新一次。总积分只累加查询成功且可量化的余额：查询失败、未知和不限量都不混入有限积分，失败显示失败/`—` 而不是 `0`。本地 token / 每日预算属于桥接用量口径，不是官方积分，也不做费用换算
 
 明细保留：小时桶 16 天、天桶 400 天、最近请求 160 条。够画一整年热力图，又不会让 `pool.json` 无限膨胀。
 
@@ -569,7 +585,7 @@ wb http --port 7666   # 管理页默认 http://127.0.0.1:7666/admin
 
 | 区块 | 内容 |
 |:---|:---|
-| KPI | Token 消耗（输入 / 输出 / 缓存读写拆分）、请求数、解码速度（副行给首字与端到端）、缓存命中率、API 等价费用、成功率环 |
+| KPI | Token 消耗（输入 / 输出 / 缓存读写拆分）、请求数、解码速度（副行给首字与端到端）、缓存命中率、总积分（标出完整 / 部分 / 失败状态）、成功率环 |
 | 时序图 | Token / 请求数 / 吞吐量三视图，柱状叠折线，悬停看逐点明细；按区间自动切小时或按天聚合 |
 | 最近请求 | 实时活动流：时间、模型、账号、token、耗时，失败的标红 |
 | 工作回潮 | GitHub 风格年度热力图，按 token 量分五档；右侧是活跃天数、总请求、总 token、峰值日 |
@@ -579,7 +595,8 @@ wb http --port 7666   # 管理页默认 http://127.0.0.1:7666/admin
 **账号池**每张卡上能看到：
 
 - **额度**：剩余 token / 预算、今日已用、缓存占比；没设预算时明确显示「未设每日预算」，不会假装是 0
-- **负载**：今日请求数、成功率、今日 token、当前并发 / 上限、平均耗时
+- **负载**：今日请求数、成功率、今日 token / 预算、缓存命中率、当前并发 / 上限、峰值并发、今日 429、平均耗时
+- **官方积分**：个人 / 企业、可用积分、最近用量（已用 / 总量）、过期时间、最近刷新时间；查询失败、未查询或不限量明确标识，不用 `0` 顶替
 - **状态**：可用 / 冷却中（带倒计时）/ 未登录 / 已停用，左侧色条同步
 - **操作**：扫码登录（弹窗直接出二维码）、测试、设预算、重置冷却、调权重、启停、删除
 
@@ -606,7 +623,21 @@ wb pool disable alice          # 停用
 wb pool reset alice            # 清冷却与失败计数
 wb pool test alice             # 发一条最小请求验证
 wb pool concurrency alice 3    # 单号并发槽位（1-10，超出会被夹住）
+
+wb checkin                     # 全号池一键签到（领取当日积分）
+wb checkin --no-claim          # 只查活动与今日状态，不领取
+wb checkin --account alice     # 只签一个号
 ```
+
+> 签到打的是 billing 端点（`/v2/billing/meter/*`），与聊天上游不同源，所以基址
+> 单独配置（`apiCompat.checkinBaseUrl`，默认 `https://www.workbuddy.cn`），但走
+> 同一套主机校验。签到**不占号池租约、不参与调度**：一个号签到失败不会影响它接
+> 任务，也不会把号打进冷却。管理页的「一键签到」按钮与 `POST /api/checkin` 走的是
+> 同一份实现。
+>
+> 官方积分查询同样打 billing 主机，基址可用 `apiCompat.creditsBaseUrl` 单独覆盖
+> （默认 `https://www.workbuddy.cn`），并和聊天/签到一样走 `assertUpstreamHost`
+> 校验。查询结果只做进程内 30 秒缓存，重启自动清空，不落盘。
 
 > 并发计数是进程内运行态，重启后自动归零。同一个 bridge 进程内的 MCP 任务和 API 流会共同遵守账号的 `maxConcurrency`；如果分别启动多个 stdio MCP 进程或多个 HTTP 服务，各进程会独立计数，需要全局并发限制时应统一连接同一个 HTTP 服务。
 
@@ -784,6 +815,7 @@ provider 报的总数拆成 `decodeFrameTokens` / `decodeTextTokens` / `decodeRe
 | `workbuddy_login` | 返回二维码（图片 + 终端字符画 + 链接），发起登录 |
 | `workbuddy_login_status` | 查进度；`confirm=true` 可在自动检测失灵时手动确认 |
 | `workbuddy_pool` | 查看号池负载与额度；切策略、启停、调权重、清冷却 |
+| `workbuddy_checkin` | 多账号一键签到：先查活动状态，未领则领取当日积分(`dryRun=true` 只查不领) |
 | `workbuddy_accounts` | 列出 / 切换默认 / 删除账号 |
 | `workbuddy_doctor` | 环境自检 |
 
@@ -834,10 +866,6 @@ wb login --site ioa         # 腾讯内网
 | `WB_DEBUG` | – | `1` 打调试日志 |
 | `WB_QUOTA_CMD` | – | 可选，外部额度探针命令，输出 JSON 供面板显示 |
 | `WB_ADMIN_TOKEN` | – | 可选，给 `/admin`、号池、统计和 API 兼容管理接口加访问令牌 |
-| `WB_PRICE_IN` | – | 输入价（元 / 百万 token），用于估算费用 |
-| `WB_PRICE_OUT` | – | 输出价（元 / 百万 token） |
-| `WB_PRICE_CACHE` | 输入价一折 | 缓存读取价（元 / 百万 token） |
-| `WB_USD_CNY` | `7.2` | CLI 返回美元成本时用的汇率 |
 
 `~/.workbuddy-bridge/config.json` 里可改默认模型、超时、是否自动授权：
 
@@ -951,8 +979,8 @@ Chat Completions 保持兼容并新增 SSE 与图片；要使用 Responses，可
 **流式响应为什么只看到文本，工具块最后才出现？**
 首版优先保证安全裁决：结构化工具调用和 DSML 都要等到上游结束才能确定最终结果。可见文本仍实时输出，`tool_use` 在响应末尾统一追加。
 
-**Responses API 为什么需要 Node.js 22.13 或更高？**
-Responses 的持久化直接使用 Node 内置 `node:sqlite`，不引入原生第三方数据库依赖；低于该版本的环境无法提供所需模块，启动持久化请求时会失败。
+**Responses API 为什么需要 Node.js 22.18 或更高？**
+Responses 的持久化直接使用 Node 内置 `node:sqlite`，不引入原生第三方数据库依赖；低于该版本的环境无法提供所需模块，启动持久化请求时会失败。源码直跑还依赖 Node 原生剥类型，`.ts` 从 22.18 起才默认可用。
 
 ## 开发
 
@@ -960,6 +988,21 @@ Responses 的持久化直接使用 Node 内置 `node:sqlite`，不引入原生�
 npm test
 npm run test:live
 ```
+
+### 发布包的构建与验证
+
+`npm pack` 打出的包不能带 `.ts`：Node 拒绝为 `node_modules` 下的文件剥类型
+（`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`；这是引擎行为，提高 Node 版本不解决）。
+所以源码直跑能过，不代表发布包能启动。
+
+```bash
+npm run build          # tsc 产出 dist/：.ts 引用改写成 .js，admin 静态资源一并复制
+npm run test:package   # 真实 npm pack → 解包到临时 node_modules → 启动 CLI
+```
+
+包内只有 `dist`，没有任何 `.ts`。`prepack` 保证 `npm pack` 前自动 build，
+`prepublishOnly` 跑 `build` 与 `test:package`。只跑源码、或只看 `npm pack --dry-run`
+的文件清单，都不足以证明发布包可用。
 
 ### 测试约定
 

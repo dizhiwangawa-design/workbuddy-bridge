@@ -108,6 +108,11 @@ function baseHeaders(credentials) {
 
 function workbuddyToolChoice(choice) {
   if (!choice || typeof choice !== 'object' || Array.isArray(choice)) return choice;
+  // 上游把 tool_choice 声明成 Go 的 string：对象形态会被直接拒绝——
+  //   json: cannot unmarshal object into Go struct field Request.tool_choice of type string
+  // 所以这里必须拍平成裸工具名，不能透传对象（实测见 test/live/sentinel-compat.mjs）。
+  // 注意：裸名字只是「语法上被接受」，实测并不构成强制——模型仍会挑自己的工具。
+  // 想强制某个具体工具，只有 'required' 可用，它强制的是「发出某个调用」而不是指定哪一个。
   if (choice.type === 'function' && choice.function?.name) {
     return String(choice.function.name);
   }

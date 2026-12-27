@@ -92,6 +92,9 @@ test('WorkBuddy 上游的指定工具选择编码为字符串', async (t) => {
     },
   });
 
+  // 必须是字符串：上游把 tool_choice 声明为 Go string，对象形态会 502
+  // （json: cannot unmarshal object into Go struct field Request.tool_choice of type string）。
+  // 实测代价记录：裸名字只保证语法被接受，不构成强制——见 test/live/sentinel-compat.mjs。
   assert.equal(seen.tool_choice, 'echo_round');
 });
 

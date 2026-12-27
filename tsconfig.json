@@ -1,0 +1,27 @@
+{
+  // 源码直接 import './x.ts'：Node 22.18+/24 原生剥类型运行，不需要构建产物。
+  // tsc 只做类型检查（noEmit），部署方式仍是「一个 Node 进程跑 src」。
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+
+    "allowImportingTsExtensions": true,
+    // 新模块以 .ts 引用既有 .js：allowJs 让 tsc 能推断它们的类型，
+    // checkJs 保持关闭，类型门槛只压在新代码上。
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+
+    // erasableSyntaxOnly：只允许 Node 能直接剥掉的语法（禁 enum / namespace /
+    // 构造函数参数属性）。第二条护栏，防止写出运行不了的 TS。
+    "strict": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts"]
+}

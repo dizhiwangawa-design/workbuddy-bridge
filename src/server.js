@@ -14,6 +14,7 @@ import {
   removeAccount,
 } from './accounts.js';
 import { loadConfig, BRIDGE_HOME } from './paths.js';
+import { runCheckin, checkinBaseUrl } from './checkin/index.ts';
 import { terminalQr, pngDataUrl } from './qr.js';
 import { info, error } from './log.js';
 
@@ -300,6 +301,58 @@ export function createServer() {
         ],
         structuredContent: { accounts: rows, default: def },
       };
+    },
+  );
+
+  // ---------------------------------------------------------------- 签到
+  server.registerTool(
+    'workbuddy_checkin',
+    {
+      title: '多账号一键签到',
+      description: [
+        '对所有（或指定）账号执行每日签到：先查活动状态，未领取则领取当日积分。',
+        'account=只签指定账号；dryRun=true 只查状态不领取（排障用）。',
+        '签到与号池调度正交：不占租约、不改权重与冷却，单个账号失败不影响其余账号。',
+      ].join(''),
+      inputSchema: {
+        account: z.string().optional().describe('只处理这个账号；省略则处理号池里的全部账号'),
+        dryRun: z.boolean().optional().describe('true = 只查状态，不调用领取接口'),
+        concurrency: z.number().int().min(1).max(8).optional().describe('跨账号并发，默认 4'),
+      },
+      annotations: { readOnlyHint: false },
+    },
+    async ({ account, dryRun, concurrency }) => {
+      try {
+        const result = await runCheckin({
+          accounts: account ? [account] : undefined,
+          claim: dryRun !== true,
+          concurrency,
+        });
+        const label = {
+          claimed: '已领取',
+          already_claimed: '今日已领',
+          preview: '未领取（只查）',
+          not_eligible: '不满足资格',
+          event_ended: '活动已结束',
+          inactive: '活动未开放',
+          auth_required: '未登录/凭证失效',
+          unsupported_account: '企业账号不支持',
+          failed: '失败',
+        };
+        const lines = result.accounts.map((a) => {
+          const credit = a.credit ? ` +${a.credit}` : '';
+          const streak = a.streakDays ? ` · 连续 ${a.streakDays} 天` : '';
+          const why = a.message ? `（${a.message}）` : '';
+          return `${a.ok ? '✓' : '✗'} ${a.account} · ${label[a.outcome] || a.outcome}${credit}${streak}${why}`;
+        });
+        const head = `签到完成：${result.summary.total} 个账号 · 领取 ${result.summary.claimed} · 今日已领 ${result.summary.already} · 失败 ${result.summary.failed} · 共 +${result.summary.credit} 积分 · ${result.ms}ms`;
+        return {
+          content: [text([head, '', ...(lines.length ? lines : ['（号池里没有账号）'])].join('\n')), text(jsonBlock(result))],
+          structuredContent: result,
+        };
+      } catch (err) {
+        return { isError: true, content: [text(err.message)] };
+      }
     },
   );
 

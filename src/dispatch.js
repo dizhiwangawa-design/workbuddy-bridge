@@ -1,10 +1,10 @@
 import { runTask } from './runner.js';
 import {
+  acquire,
+  beginLease,
   isQuotaError,
-  pickAccount,
   resetCooldown,
   syncPool,
-  withAccountLease,
 } from './pool.js';
 import { debug } from './log.js';
 
@@ -18,8 +18,27 @@ import { debug } from './log.js';
 
 const RETRYABLE = new Set(['AUTH_REQUIRED', 'COOLDOWN', 'QUOTA_EXCEEDED']);
 
+/**
+ * 租约内执行：成功、失败、抛异常都在 finally 里结算一次。
+ * release 幂等，救援采样复用同一个租约时不会被记两次账。
+ */
+async function runOnLease(lease, options) {
+  let result;
+  try {
+    result = await runTask({ ...options, account: lease.account });
+    return result;
+  } finally {
+    lease.release(result || {
+      ok: false,
+      code: 'DISPATCH_ERROR',
+      error: '任务在执行前或执行中抛出异常',
+      durationMs: 0,
+    });
+  }
+}
+
 async function runMeteredTask(account, options) {
-  return withAccountLease(account, () => runTask({ ...options, account }));
+  return runOnLease(beginLease(account), options);
 }
 
 export async function dispatchTask(options = {}) {
@@ -38,32 +57,32 @@ export async function dispatchTask(options = {}) {
   let last = null;
 
   for (let i = 0; i < maxAttempts; i++) {
-    const pick = pickAccount({ exclude: tried });
+    const { lease, reason, retryAt } = acquire({ exclude: tried });
 
-    if (!pick.name) {
+    if (!lease) {
       if (!attempts.length) {
         return {
           ok: false,
           code: 'POOL_EMPTY',
           text: '',
-          error: `号池里没有可用账号（${pick.reason}）`,
-          hint: pick.retryAt
-            ? `最早 ${Math.ceil((pick.retryAt - Date.now()) / 1000)} 秒后有账号结束冷却`
+          error: `号池里没有可用账号（${reason}）`,
+          hint: retryAt
+            ? `最早 ${Math.ceil((retryAt - Date.now()) / 1000)} 秒后有账号结束冷却`
             : '执行 wb login 扫码添加账号，或在 wb admin 里启用/重置账号',
           attempts,
-          retryAt: pick.retryAt,
+          retryAt,
         };
       }
       break;
     }
 
-    tried.push(pick.name);
-    debug(`dispatch → ${pick.name}（第 ${i + 1} 次）`);
+    tried.push(lease.account);
+    debug(`dispatch → ${lease.account}（第 ${i + 1} 次）`);
 
-    const res = await runMeteredTask(pick.name, rest);
+    const res = await runOnLease(lease, rest);
 
-    attempts.push({ account: pick.name, code: res.code, ok: res.ok, durationMs: res.durationMs });
-    last = { ...res, account: pick.name };
+    attempts.push({ account: lease.account, code: res.code, ok: res.ok, durationMs: res.durationMs });
+    last = { ...res, account: lease.account };
 
     if (res.ok) return { ...last, attempts };
 
@@ -74,7 +93,7 @@ export async function dispatchTask(options = {}) {
     if (!RETRYABLE.has(res.code) || hasOutput || res.code === 'ABORTED') break;
     if (res.code === 'TIMEOUT') break;
 
-    debug(`${pick.name} 失败（${res.code}），换下一个号`);
+    debug(`${lease.account} 失败（${res.code}），换下一个号`);
   }
 
   if (!last) {

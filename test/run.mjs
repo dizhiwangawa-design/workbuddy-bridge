@@ -394,7 +394,8 @@ await test('管理令牌会注入页面并用于后续 API 请求', async () => 
   const server = await startHttpServer({ port: 0, host: '127.0.0.1', mcp: false });
   try {
     const html = await fetch(`http://127.0.0.1:${server.port}/admin?token=test-admin-token`).then((r) => r.text());
-    assert(html.includes('var TOKEN="test-admin-token"'), '管理页没有携带令牌');
+    assert(html.includes('window.__WB_ADMIN__={token:"test-admin-token"}'), '管理页没有携带令牌');
+    assert(html.includes('/admin/assets/scripts/app.js'), '管理页没有引用拆分后的脚本');
     const res = await fetch(`http://127.0.0.1:${server.port}/api/pool`, {
       headers: { 'x-wb-token': 'test-admin-token' },
     });
@@ -405,20 +406,52 @@ await test('管理令牌会注入页面并用于后续 API 请求', async () => 
   }
 });
 
-await test('管理页账号卡片能渲染模型标签', async () => {
-  const vm = await import('node:vm');
-  const { adminPage } = await import('../src/admin.js');
-  const html = adminPage({ home: '/tmp/test-bridge' });
-  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  assertEqual(scripts.length, 1, '管理页内联脚本数');
-  const source = scripts[0][1];
-  const start = source.indexOf('var TOKEN=');
-  const end = source.indexOf('function renderPool(){');
-  assert(start >= 0 && end > start, '没有找到账号卡片渲染代码');
+await test('管理页总积分 KPI 用官方积分状态替代 API 等价', async () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'admin', 'public', 'scripts', 'statistics.js'),
+    'utf8',
+  );
+  assert(!src.includes('API 等价'), '旧费用 KPI 不应保留');
+  assert(!src.includes('costCny') && !src.includes('costSource'), '旧费用字段不应被读取');
+  assert(src.includes("label:'总积分'"), '第 5 张 KPI 应为总积分');
+  assert(src.includes("summaryView(state.credits)"), 'KPI 应读积分快照');
+});
 
-  const context = {};
-  vm.runInNewContext(source.slice(start, end), context);
-  const rendered = context.card({
+await test('管理页只有手动刷新按钮强制拉积分，5 秒轮询不穿透 30 秒周期', async () => {
+  const src = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'admin', 'public', 'scripts', 'app.js'),
+    'utf8',
+  );
+  assert(src.includes("btn-refresh').addEventListener('click',function(){ load(true); })"), '刷新按钮必须显式触发强制积分刷新');
+  assert(src.includes("  load();\n"), '初始加载不应强制刷新积分');
+  assert(src.includes("  load();\n},5000)"), '5 秒轮询不得传 force，否则积分周期会变成 5 秒');
+});
+
+await test('管理页积分轮询器固定 30 秒并强制刷新', async () => {
+  const { createCreditsLoader, CREDITS_REFRESH_MS } = await import('../src/admin/public/scripts/credits-loader.js');
+  assertEqual(CREDITS_REFRESH_MS, 30000);
+  const timers=[];
+  const paths=[];
+  let n=0;
+  const loader=createCreditsLoader({
+    request(path){paths.push(path); n+=1; return Promise.resolve({ok:true,total:n});},
+    setInterval(fn,ms){timers.push({fn,ms}); return timers.length-1;},
+    clearInterval(){},
+  });
+  loader.start();
+  await new Promise((resolve)=>setTimeout(resolve,0));
+  assertEqual(timers[0].ms,30000,'轮询周期必须是 30 秒');
+  await loader.refresh();
+  assertEqual(paths[0],'/api/credits','首次读请求');
+  assertEqual(paths[1],'/api/credits?refresh=1','手动刷新必须穿透服务端 TTL');
+  assertEqual(loader.snapshot.total,2);
+  loader.stop();
+});
+
+await test('管理页账号卡片能渲染模型标签', async () => {
+  // 卡片渲染已拆成纯函数模块（不依赖 DOM），Node 里可以直接 import。
+  const { card } = await import('../src/admin/public/scripts/accounts-render.js');
+  const rendered = card({
     name: 'alice',
     model: 'deepseek-v4.1-flash',
     status: 'ready',
@@ -440,42 +473,28 @@ await test('管理页账号卡片能渲染模型标签', async () => {
 });
 
 await test('管理页弹窗主按钮保留品牌色背景与白色文字', async () => {
-  const { adminPage } = await import('../src/admin.js');
-  const html = adminPage({ home: '/tmp/test-bridge' });
+  const css = fs.readFileSync(
+    path.join(__dirname, '..', 'src', 'admin', 'public', 'styles', 'dashboard.css'),
+    'utf8',
+  );
   assert(
-    /\.modal \.row button\.primary\{[^}]*background:var\(--brand\);[^}]*color:#fff;?/.test(html),
+    /\.modal \.row button\.primary\{[^}]*background:var\(--brand\);[^}]*color:#fff;?/.test(css),
     '弹窗主按钮缺少可读的前景与背景配色',
   );
 });
 
 await test('管理页为客户端 Key 生成不重名的默认名称', async () => {
-  const vm = await import('node:vm');
-  const { adminPage } = await import('../src/admin.js');
-  const html = adminPage({ home: '/tmp/test-bridge' });
-  const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];
-  const start = source.indexOf('function num(');
-  const end = source.indexOf('function renderApi(){');
-  const context = {};
-  vm.runInNewContext(source.slice(start, end), context);
-  assertEqual(typeof context.defaultKeyName, 'function', '缺少默认 Key 命名函数');
-  assertEqual(context.defaultKeyName([], 'dashboard'), 'dashboard');
+  const { defaultKeyName } = await import('../src/admin/public/scripts/endpoints.js');
+  assertEqual(defaultKeyName([], 'dashboard'), 'dashboard');
   assertEqual(
-    context.defaultKeyName([{ name: 'dashboard' }, { name: 'dashboard-2' }], 'dashboard'),
+    defaultKeyName([{ name: 'dashboard' }, { name: 'dashboard-2' }], 'dashboard'),
     'dashboard-3',
   );
 });
 
 await test('管理页 Key 用量按 Anthropic、Chat、Responses 分开显示', async () => {
-  const vm = await import('node:vm');
-  const { adminPage } = await import('../src/admin.js');
-  const html = adminPage({ home: '/tmp/test-bridge' });
-  const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];
-  const start = source.indexOf('function num(');
-  const end = source.indexOf('function renderApi(){');
-  const context = {};
-  vm.runInNewContext(source.slice(start, end), context);
-  assertEqual(typeof context.keyUsageHtml, 'function', '缺少 Key 用量渲染函数');
-  const rendered = context.keyUsageHtml({
+  const { keyUsageHtml } = await import('../src/admin/public/scripts/endpoints.js');
+  const rendered = keyUsageHtml({
     anthropic: { req: 2, tokens: 120 },
     openai_chat: { req: 1, tokens: 30 },
   });
@@ -491,16 +510,9 @@ await test('管理页 Key 用量按 Anthropic、Chat、Responses 分开显示', 
 });
 
 await test('管理页 OpenAI 卡片明确展示 Base URL、接口与模型目录地址', async () => {
-  const vm = await import('node:vm');
-  const { adminPage } = await import('../src/admin.js');
-  const html = adminPage({ home: '/tmp/test-bridge' });
-  const source = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][0][1];
-  const start = source.indexOf('function num(');
-  const end = source.indexOf('function renderApi(){');
-  const context = {};
-  vm.runInNewContext(source.slice(start, end), context);
-  assertEqual(typeof context.openAiEndpointRows, 'function', '缺少 OpenAI 地址渲染函数');
-  const rendered = context.openAiEndpointRows('http://127.0.0.1:7666', {
+  // 地址渲染已拆成纯函数模块（不依赖 DOM），Node 里可以直接 import。
+  const { openAiEndpointRows } = await import('../src/admin/public/scripts/endpoints.js');
+  const rendered = openAiEndpointRows('http://127.0.0.1:7666', {
     openai_chat: { req: 4, tokens: 400 },
     openai_responses: { req: 3, tokens: 300 },
   });
