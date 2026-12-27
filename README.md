@@ -244,7 +244,7 @@ if (toolUse) {
 
 **关闭方式（当前二选一）**：`PATCH /api/api-compat` 传
 `{"continuationRetry": false}`、或环境变量 `WB_CONTINUATION_RETRY=0`。环境变量作为
-应急开关优先于磁盘配置。默认开启。关闭后不再内部救援，但未完成声明仍可能触发 Codex 宽限，且不会阻止客户端主动重发。管理页目前只有「回合续跑约束」（提示层的
+应急开关优先于磁盘配置。默认开启。关闭后不再内部救援，也不发放桥接控制的 Codex 宽限；客户端仍可主动重发，重发请求继续受等待、去重和发布闸门约束。管理页目前只有「回合续跑约束」（提示层的
 `continuationNudge`）开关，判定层的 `continuationRetry` 还没有对应的界面开关，
 `stats.continuation` 也还没有在面板上展示。
 

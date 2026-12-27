@@ -202,6 +202,29 @@ turnRound.state                   // 最新台账状态（只读视图）
 
 运行时一个字都不读它们——读了就会长出第二份真值，闸门随即能两边各说一套。
 
+### 2.4 S3b 权威恢复的边界（存储内核已在，运行时未接线）
+
+`responses-store.js` 已提供 `commitTurnAuthorization`、`verifyOperation`、`markDelivery` 和
+`readReservationState`，并由 Worker 以短事务保证检查点、绑定与预留的一致性。这些 API
+本身不改变回合域的权威来源；当前 `TurnRound` 仍由内存 `ledger` 驱动，Responses 发布点
+也没有在编码前等待权威提交，所以重启恢复、发布前预留和未知结果阻塞都不属于线上能力。
+
+接入时不能把 `reserveTurnSlot()` 直接插在 `noteDispatch()` 后面：`noteDispatch()` 会先
+推进内存版本，而数据库预留使用父版本 CAS，失败会留下两份版本事实。正确边界是新增
+`TurnAdmission`（由 `controller.ts` 暴露，I/O 仍在运行时/存储层）：
+
+1. `begin` 阶段按 `previous_response_id + scope` 读取并严格校验检查点与绑定；不能证明的父状态
+   直接 `recovery_blocked`，不猜测授权。
+2. `decide` 和 `allowedCalls` 过滤仍由现有回合域完成；准入层计算包含分派、选择消费和预算
+   的候选下一状态，但在权威事务成功前不提交真实内存状态。
+3. 发布前一次 `commitTurnAuthorization` 写检查点、绑定和 reservation；仅 `ok` 或同
+   `operationId` 的 `replayed` 允许进入 SSE/JSON/WS 编码。`unknown` 必须先查证，仍未知就阻塞。
+4. 交付确认后 `markDelivery('delivered')`；发布前中断保留 `reserved`，发布后回执不明标为
+   `unknown`，两者都禁止自动重发。
+
+S3b 默认关闭，先对新会话固定分组灰度。完成 `turn-admission-runtime` 的三种传输、重启、
+竞争、三处中断和 `unknown` 阻塞用例前，只能把当前实现称为“存储安全内核”，不能称为权威恢复。
+
 ## 3. 已落地：`src/responses/`（api-responses 第一刀）
 
 `api-responses.js` 从 2372 行降到 1815 行，先把周边叶子职责搬出去：
@@ -217,7 +240,7 @@ turnRound.state                   // 最新台账状态（只读视图）
 | `responses/errors.ts` | 运行时错误工厂（叶子模块共用，避免环） |
 
 仍然留在 `api-responses.js` 的是「一次请求的执行胶水」：`setupAttempt` 里的上游采样、
-live 增量发布、取消与持久化、`create` 的号池重试。它现在是 1955 行（**本次核对**，
+live 增量发布、取消与持久化、`create` 的号池重试。它现在是 2046 行（**本次核对**，
 `wc -l` 实测；上一版记的 1815 是第一次拆分后的数字，S1a–S4 让执行器又长回来一截），
 但剩下的部分是一个**边界明确**的执行器，不再混杂所有职责。
 
