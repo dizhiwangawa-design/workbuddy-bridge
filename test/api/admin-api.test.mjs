@@ -326,3 +326,41 @@ test('管理页暴露回合续跑约束开关，PATCH 可改并回读', async ()
     });
   });
 });
+
+test('管理页拆分为静态资源后仍注入令牌与数据目录', async () => {
+  await withServer(async (baseUrl) => {
+    const response = await adminFetch(baseUrl, '/admin');
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /window\.__WB_ADMIN__=\{token:"admin-fixture"\}/);
+    assert.match(html, /\/admin\/assets\/scripts\/app\.js/);
+    assert.match(html, /\/admin\/assets\/styles\/base\.css/);
+    assert.match(html, /\/admin\/assets\/styles\/responsive\.css/);
+    assert.match(html, /数据目录/);
+    assert.doesNotMatch(html, /<style>/);
+    assert.doesNotMatch(html, /<script>var TOKEN/);
+  });
+});
+
+test('管理页静态资源可独立加载，且路径穿越被拒绝', async () => {
+  await withServer(async (baseUrl) => {
+    const css = await fetch(`${baseUrl}/admin/assets/styles/base.css`);
+    assert.equal(css.status, 200);
+    assert.match(css.headers.get('content-type') || '', /text\/css/);
+    assert.match(await css.text(), /--brand/);
+
+    const js = await fetch(`${baseUrl}/admin/assets/scripts/app.js`);
+    assert.equal(js.status, 200);
+    assert.match(js.headers.get('content-type') || '', /javascript/);
+    assert.match(await js.text(), /hooks\.reload/);
+
+    for (const pathname of [
+      '/admin/assets/%2e%2e/admin/render.ts',
+      '/admin/assets/scripts/nope.js',
+      '/admin/assets/',
+    ]) {
+      const response = await fetch(`${baseUrl}${pathname}`);
+      assert.equal(response.status, 404, `${pathname} 必须 404`);
+    }
+  });
+});

@@ -81,7 +81,6 @@ export function emptyMetrics() {
     ttftReq: 0,
     decodeMs: 0,
     decodeTokens: 0,
-    cost: 0,
   };
 }
 
@@ -106,7 +105,6 @@ function addMetrics(target, src) {
   target.ttftReq += src?.ttftReq || 0;
   target.decodeMs += src?.decodeMs || 0;
   target.decodeTokens += src?.decodeTokens || 0;
-  target.cost += src?.cost || 0;
   return target;
 }
 
@@ -135,16 +133,126 @@ export function addBucket(target, src) {
 }
 
 /**
- * 「回合被截停」的累计计数（不是区间统计，跟着 series 一起落盘）。
+ * 「回合被截停 / 被扣留」的累计计数（不是区间统计，跟着 series 一起落盘）。
  *
- *   cut      判定为截停的次数：正文在宣布下一步，但这一轮没有工具调用
- *   retried  真的向上游又发了一轮续跑请求的次数
- *   rescued  续跑之后当轮拿到了工具调用的次数
+ *   cut       判定为截停的次数：正文在宣布下一步，但这一轮没有工具调用
+ *   retried   真的向上游又发了一轮续跑请求的次数
+ *   rescued   续跑之后当轮拿到了工具调用的次数
+ *   candidate 进入发布闸门的调用数
+ *   withheld  发布闸门按 allowedCalls 扣留、没有进终态的调用数
+ *   reserved  白名单比本批候选更窄时，被单项确认放行的调用数（两者等长时不重复记）
+ *   written   真正写进终态的调用数
+ *   blocked   以阻塞原因交付的次数
+ *   grace     发放一次性续跑宽限的次数
+ *   receiptMatched / progressVerified / shadowDropped / versionConflict 见下方说明
  *
  * 没有 rescued / retried 这个比值就无从判断这次修复是否有效，所以三个数都要记。
+ * 后加的键同理：只有知道"候选多少、扣留多少、写出多少"，才能判断闸门是在拦
+ * 该拦的东西，还是把正常交付也一起拦掉了。
  */
+export const CONTINUATION_KEYS = [
+  'cut',
+  'retried',
+  'rescued',
+  'candidate',
+  'withheld',
+  'reserved',
+  'written',
+  'receiptMatched',
+  'progressVerified',
+  'blocked',
+  'grace',
+  'shadowDropped',
+  'versionConflict',
+];
+
+/**
+ * 扣留原因的白名单（有限枚举）。
+ *
+ * 取值就是回合判定里 withhold 的那几个固定原因；白名单外一律并进 other。
+ * 这些计数跟着 pool.json 落盘、又会出现在聚合面上，所以模型正文、工具参数、
+ * response id 之类的自由文本一个都不许从这里进来。
+ */
+export const WITHHOLD_REASONS = [
+  'awaiting_choice',
+  'pending_choice_unanswered',
+  'choice_ambiguous',
+  'no_binding',
+  'choice_no_binding',
+  'choice_binding_tool_mismatch',
+  'choice_binding_call_mismatch',
+  'choice_binding_field_mismatch',
+  'choice_binding_scope_expanded',
+  'duplicate_request',
+  'duplicate_choice_action',
+  'duplicate_chosen_step',
+  'choice_gate_budget_spent',
+  'choice_gate_after_delivery',
+  // 每步救援上限：branch 5d 以 withhold: true 返回，漏登记就会被并进 other——
+  // "为什么这一步不发了"正是面板要回答的问题，不能没有桶。
+  'step_rescue_exhausted',
+  // 完成声明与调用同批（§6 S2 的冲突规则）：这一批调用被扣留、并把冲突说明交给用户。
+  'declared_final',
+  // 请求明确禁止工具调用时，模型仍返回调用；不能混进 other 掩盖判定层闸门。
+  'tool_choice_none',
+  // 发布白名单的边界（§6 S2）：缺列表不等于没有限制，四种坏输入各自留一个桶，
+  // 面板上才能看出是执行器漏给、形状错了，还是列表里混进了本批之外的动作。
+  'allowed_calls_missing',
+  'allowed_calls_not_array',
+  'allowed_calls_not_string',
+  'allowed_calls_unknown_signature',
+  // 列表合法但不够用：没在列表里的候选，或同签名的配额已经按次用完。
+  'allowed_calls_excess',
+  // dispatch 却列不出任何候选：判定与事实自相矛盾，单独一条，别混进正常等待。
+  'allowed_calls_empty_on_dispatch',
+];
+
+// 这四项字段先于发射点存在：receiptMatched / progressVerified 的信号要到
+// 回执匹配与进展验证那一步才有，shadowDropped / versionConflict 要等影子写入
+// 与状态版本冲突落地。先把 schema、落盘兼容和 buildStats 铺平，后续阶段只加
+// 发射点；反过来的话，每加一个计数器都要再兼容一次旧 pool.json。
 export function emptyContinuation() {
-  return { cut: 0, retried: 0, rescued: 0 };
+  const counters = {};
+  for (const key of CONTINUATION_KEYS) counters[key] = 0;
+  return { ...counters, withholdReasons: {} };
+}
+
+/** 白名单外的原因并进 other：计数里只留有限枚举。 */
+export function withholdReasonKey(reason) {
+  const key = String(reason ?? '');
+  return WITHHOLD_REASONS.includes(key) ? key : 'other';
+}
+
+/**
+ * 把累计计数收敛到当前 schema：旧快照缺的键补 0，未知旧键丢弃，
+ * 原因桶只留白名单与 other。丢弃未知键是刻意的——聚合面只该承载固定枚举，
+ * 不认识的旧键继续传播下去等于把来源不明的文本留在落盘数据里。
+ */
+export function normalizeContinuation(raw) {
+  const out = emptyContinuation();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const key of CONTINUATION_KEYS) {
+    const value = Number(raw[key]);
+    if (Number.isFinite(value) && value > 0) out[key] = value;
+  }
+  const reasons = raw.withholdReasons && typeof raw.withholdReasons === 'object'
+    && !Array.isArray(raw.withholdReasons)
+    ? raw.withholdReasons
+    : {};
+  for (const [reason, value] of Object.entries(reasons)) {
+    const count = Number(value);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    const key = withholdReasonKey(reason);
+    out.withholdReasons[key] = (out.withholdReasons[key] || 0) + count;
+  }
+  return out;
+}
+
+/** 计数一律挂在 pool.series.continuation 上，先补齐形状再改值。 */
+function ensureContinuation(pool) {
+  if (!pool.series) pool.series = emptySeries();
+  pool.series.continuation = normalizeContinuation(pool.series.continuation);
+  return pool.series.continuation;
 }
 
 export function emptySeries() {
@@ -159,24 +267,35 @@ export function emptySeries() {
 }
 
 /**
- * 累加截停计数。请求路径上直接调用它，避免为一次计数伪造一条 sample。
+ * 累加全部回合计数。请求路径上直接调用它，避免为一次计数伪造一条 sample。
+ *
+ * 只认 CONTINUATION_KEYS 里的键：调用方写错键名不会被静默当成新字段写进
+ * 落盘数据，也不会抛错影响请求本身。
  *
  * @param {object} pool 号池对象
- * @param {{cut?: number, retried?: number, rescued?: number}} delta
+ * @param {Record<string, number>} delta
  * @returns {object} 更新后的计数
  */
 export function recordContinuation(pool, delta = {}) {
-  if (!pool.series) pool.series = emptySeries();
-  const s = pool.series;
-  s.continuation = {
-    ...emptyContinuation(),
-    ...(s.continuation && typeof s.continuation === 'object' ? s.continuation : {}),
-  };
-  for (const key of ['cut', 'retried', 'rescued']) {
+  const continuation = ensureContinuation(pool);
+  for (const key of CONTINUATION_KEYS) {
     const value = Number(delta[key]);
-    if (Number.isFinite(value) && value > 0) s.continuation[key] += value;
+    if (Number.isFinite(value) && value > 0) continuation[key] += value;
   }
-  return s.continuation;
+  return continuation;
+}
+
+/**
+ * 记一次扣留原因。原因走 WITHHOLD_REASONS 白名单，其余并进 other。
+ *
+ * 为什么单独开一个接口而不是塞进 recordContinuation：原因是有界的键值对，
+ * 混进数值键的遍历里就会把"未知键忽略"的规则破坏掉。
+ */
+export function recordWithholdReason(pool, reason) {
+  const continuation = ensureContinuation(pool);
+  const key = withholdReasonKey(reason);
+  continuation.withholdReasons[key] = (continuation.withholdReasons[key] || 0) + 1;
+  return continuation;
 }
 
 /** 兼容旧 pool.json：缺字段补齐，别让面板因为一个 undefined 整块空白。 */
@@ -190,17 +309,16 @@ export function normalizeSeries(raw) {
     days: raw.days && typeof raw.days === 'object' ? raw.days : {},
     events: Array.isArray(raw.events) ? raw.events.slice(0, MAX_EVENTS) : [],
     // 旧 pool.json 没有这个字段：缺了就补齐，不能让面板因为一个 undefined 空白。
-    continuation: {
-      ...emptyContinuation(),
-      ...(raw.continuation && typeof raw.continuation === 'object' ? raw.continuation : {}),
-    },
+    // 走 normalizeContinuation 而不是对象展开：旧快照里的未知键与超范围原因
+    // 都要在重载时收敛掉，否则一份旧文件能把自由文本带进聚合面。
+    continuation: normalizeContinuation(raw.continuation),
     seq: Number(raw.seq || 0) || 0,
   };
 }
 
 /**
  * 记一次任务。
- * sample: { at, account, model, ok, code, tin, tout, cacheRead, cacheWrite, ms, cost }
+ * sample: { at, account, model, ok, code, tin, tout, cacheRead, cacheWrite, ms }
  */
 export function recordSample(pool, sample, now = Date.now()) {
   if (!pool.series) pool.series = emptySeries();
@@ -227,7 +345,6 @@ export function recordSample(pool, sample, now = Date.now()) {
     ttftReq: sample.ttftMs > 0 ? 1 : 0,
     decodeMs: sample.decodeMs || 0,
     decodeTokens: sample.decodeMs > 0 ? (sample.tout || 0) : 0,
-    cost: sample.cost || 0,
   };
 
   for (const [map, key] of [
@@ -337,36 +454,11 @@ export function seriesPoints(pool, from, to, granularity) {
   return out;
 }
 
-export function priceConfig() {
-  const num = (v, d) => (v === undefined || v === '' || Number.isNaN(Number(v)) ? d : Number(v));
-  const pin = num(process.env.WB_PRICE_IN, 0);
-  const pout = num(process.env.WB_PRICE_OUT, 0);
-  return {
-    usdCny: num(process.env.WB_USD_CNY, 7.2),
-    pin,
-    pout,
-    // 缓存读默认按输入价的一折，可单独覆盖
-    pcache: num(process.env.WB_PRICE_CACHE, pin * 0.1),
-  };
-}
-
-function costOf(b, price) {
-  if (b.cost > 0) return { cny: b.cost * price.usdCny, source: 'cli', usd: b.cost };
-  if (price.pin || price.pout) {
-    const cached = cacheReadSafe(b);
-    const fresh = Math.max(0, (b.tin || 0) - cached);
-    const cny =
-      (fresh * price.pin + (b.tout || 0) * price.pout + cached * price.pcache) / 1e6;
-    return { cny, source: 'price', usd: price.usdCny ? cny / price.usdCny : 0 };
-  }
-  return { cny: null, source: 'none', usd: 0 };
-}
-
-export function summarize(points, price = priceConfig()) {
+export function summarize(points) {
   const b = emptyBucket();
   for (const p of points) addBucket(b, p);
 
-  const summary = summarizeMetrics(b, price);
+  const summary = summarizeMetrics(b);
   let peakThroughput = 0;
   for (const point of points) {
     const value = point.ms ? (point.tout || 0) / (point.ms / 1000) : 0;
@@ -374,16 +466,16 @@ export function summarize(points, price = priceConfig()) {
   }
   summary.peakThroughput = peakThroughput;
   const byApi = Object.fromEntries(
-    Object.entries(b.apis).map(([api, metrics]) => [api, summarizeMetrics(metrics, price)]),
+    Object.entries(b.apis).map(([api, metrics]) => [api, summarizeMetrics(metrics)]),
   );
   const byKey = Object.fromEntries(
     Object.entries(b.keys).map(([keyId, entry]) => [
       keyId,
       {
         name: entry.name,
-        ...summarizeMetrics(entry, price),
+        ...summarizeMetrics(entry),
         apis: Object.fromEntries(
-          Object.entries(entry.apis).map(([api, metrics]) => [api, summarizeMetrics(metrics, price)]),
+          Object.entries(entry.apis).map(([api, metrics]) => [api, summarizeMetrics(metrics)]),
         ),
       },
     ]),
@@ -398,13 +490,12 @@ function cacheReadSafe(b) {
   return Math.min(read, tin);
 }
 
-function summarizeMetrics(b, price) {
+function summarizeMetrics(b) {
   let peakThroughput = 0;
   const v = b.ms ? (b.tout || 0) / (b.ms / 1000) : 0;
   if (v > peakThroughput) peakThroughput = v;
 
   const tokens = b.tin + b.tout;
-  const cost = costOf(b, price);
 
   const decodeMs = b.decodeMs || 0;
   const decodeTokens = b.decodeTokens || 0;
@@ -436,9 +527,6 @@ function summarizeMetrics(b, price) {
     decodeMs,
     decodeTokens,
     decodeThroughput: decodeMs ? decodeTokens / (decodeMs / 1000) : null,
-    costCny: cost.cny,
-    costSource: cost.source,
-    costUsd: cost.usd,
   };
 }
 
@@ -476,7 +564,6 @@ function previousWindow(range, win) {
 
 /** 主入口：区间聚合 + 环比 + 时序点 + 最近请求 + 年度热力图。 */
 export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
-  const price = priceConfig();
   const win = rangeWindow(range, now);
 
   let from = win.from;
@@ -488,7 +575,7 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
   const span = Math.max(win.to - from, HOUR_MS);
   const granularity = span <= 3 * DAY_MS + HOUR_MS ? 'hour' : 'day';
   const points = seriesPoints(pool, from, win.to, granularity);
-  const totals = summarize(points, price);
+  const totals = summarize(points);
   const { byApi, byKey, ...totalValues } = totals;
 
   // 环比：等长的前一段。全部区间没有「上一段」，返回 null 让前端不显示箭头
@@ -496,7 +583,7 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
   if (range !== 'all' && from - span > 0) {
     const previous = previousWindow(range, win);
     const prevPoints = seriesPoints(pool, previous.from, previous.to, granularity);
-    prev = summarize(prevPoints, price);
+    prev = summarize(prevPoints);
   }
 
   const rangeEvents = (pool.series?.events || []).filter((e) => e.at >= from && e.at <= win.to);
@@ -521,10 +608,6 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
             prev.cacheHitRate && totals.cacheHitRate
               ? totals.cacheHitRate / prev.cacheHitRate - 1
               : null,
-          cost:
-            prev.costCny && totals.costCny
-              ? totals.costCny / prev.costCny - 1
-              : null,
         }
       : null,
     series: points.map((p) => ({
@@ -543,15 +626,10 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
       decodeThroughput: p.decodeMs ? p.decodeTokens / (p.decodeMs / 1000) : null,
     })),
     events,
-    // 累计值，不随 range 变化；面板据此显示「截停 → 已续跑 → 救回」。
-    continuation: {
-      ...emptyContinuation(),
-      ...(pool.series?.continuation && typeof pool.series.continuation === 'object'
-        ? pool.series.continuation
-        : {}),
-    },
+    // 累计值，不随 range 变化；面板据此显示「截停 → 已续跑 → 救回」，
+    // 以及发布闸门的「候选 → 扣留 → 预留 → 写出」。
+    continuation: normalizeContinuation(pool.series?.continuation),
     heatmap: buildHeatmap(pool, now),
-    price: { ...price, configured: Boolean(price.pin || price.pout) },
     generatedAt: now,
   };
 }

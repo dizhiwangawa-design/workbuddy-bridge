@@ -55,6 +55,14 @@ export function readAccountCredentials(accountName, {
         accessToken: auth.accessToken,
         refreshToken,
         uid: String(doc.account?.uid || ''),
+        // 签到的请求头需要 OAuth 域与企业身份；企业账号在客户端侧根本
+        // 没有签到入口，所以 type 是「该不该发请求」的判据，不是装饰。
+        domain: typeof auth.domain === 'string' ? auth.domain : '',
+        accountType: typeof doc.account?.type === 'string' ? doc.account.type : '',
+        // 企业积分接口要求 X-Enterprise-Id / X-Tenant-Id；只从已有凭证读，不新增文件。
+        enterpriseId: typeof (doc.account?.enterpriseId || auth.enterpriseId) === 'string'
+          ? String(doc.account?.enterpriseId || auth.enterpriseId)
+          : '',
         expiresAt,
         refreshExpiresAt,
         needsRefresh: expiresAt !== null && expiresAt - now <= refreshSkewMs,

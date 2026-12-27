@@ -1,0 +1,18 @@
+{
+  // 发布构建：npm 包不能直接带 .ts —— Node 在 node_modules 下禁止剥类型
+  // （ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING）。这里把 src/ 与 bin/ 编译成
+  // dist/，让 runtime 只看到 .js。不能复用 tsconfig.json：那个是 noEmit +
+  // allowImportingTsExtensions，与 emit 冲突。
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": ".",
+    "allowJs": true,
+    "checkJs": false,
+    // 源码写 './x.ts'，发布产物必须是 './x.js'；.js 产物的同一引用也会被改写。
+    "rewriteRelativeImportExtensions": true,
+    "noEmit": false,
+    "declaration": false
+  },
+  "include": ["bin/**/*.js", "src/**/*.ts", "src/**/*.js"]
+}

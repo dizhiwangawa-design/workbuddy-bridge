@@ -81,6 +81,8 @@ export function defaultConfig() {
       finishGraceMs: 2000,
       totalTimeoutMs: 600000,
       upstreamBaseUrl: 'https://copilot.tencent.com',
+      // 签到打的是 billing 端点，与聊天上游不同源，因此单独一项
+      checkinBaseUrl: 'https://www.workbuddy.cn',
       defaultModel: 'deepseek-v4.1-flash',
       timeoutMs: 900000,
       keys: [],

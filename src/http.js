@@ -3,9 +3,11 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { getSession, latestSession, listSessions, startLogin } from './login.js';
 import { pngDataUrl } from './qr.js';
 import { createServer } from './server.js';
-import { adminPage } from './admin.js';
+import { adminAsset, adminPage } from './admin.js';
 import { probeAccount } from './dispatch.js';
 import { poolView, resetCooldown, setStrategy, updateAccount, loadPool } from './pool.js';
+import { runCheckin } from './checkin/index.ts';
+import { refreshCredits } from './credits/index.ts';
 import { buildStats, RANGES } from './stats.js';
 import { BRIDGE_HOME } from './paths.js';
 import { ensureAccount, removeAccount } from './accounts.js';
@@ -253,6 +255,17 @@ export async function startHttpServer({
         return;
       }
 
+      if (p.startsWith('/admin/assets/')) {
+        const asset = adminAsset(p);
+        if (!asset) return send(res, 404, 'not found');
+        res.writeHead(200, {
+          'content-type': asset.type,
+          'cache-control': 'no-cache',
+        });
+        res.end(asset.body);
+        return;
+      }
+
       if (p === '/' || p === '/admin') {
         if (!admin.allowsPage(req, url)) return send(res, 401, '需要管理令牌：?token=…');
         send(res, 200, adminPage({ home: BRIDGE_HOME, token: admin.required ? String(adminToken) : '' }), 'text/html; charset=utf-8');
@@ -271,6 +284,29 @@ export async function startHttpServer({
       if (p.startsWith('/api/pool')) {
         if (!admin.allows(req)) return json(res, 401, { ok: false, error: '需要管理令牌' });
         if (await handlePoolApi(req, res, url, p)) return;
+      }
+
+      // ------------------------------------------------------- 积分 API
+      if (p === '/api/credits') {
+        if (!admin.allows(req)) return json(res, 401, { ok: false, error: '需要管理令牌' });
+        if (req.method !== 'GET') return json(res, 405, { ok: false, error: 'method not allowed' });
+        const force = url.searchParams.get('refresh') === '1';
+        const snapshot = await refreshCredits({ force });
+        return json(res, 200, snapshot);
+      }
+
+      if (p === '/api/checkin') {
+        if (!admin.allows(req)) return json(res, 401, { ok: false, error: '需要管理令牌' });
+        if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'method not allowed' });
+        const body = await readBody(req);
+        // 管理页与 CLI 都会打这里：面板要求一键即领，所以默认 claim 为真，
+        // 只有显式传 false 才是「只查状态」的预览。
+        const result = await runCheckin({
+          accounts: Array.isArray(body.accounts) ? body.accounts.map(String) : undefined,
+          claim: body.claim !== false,
+          concurrency: Number(body.concurrency) || undefined,
+        });
+        return json(res, 200, { ok: true, ...result }), true;
       }
 
       if (p === '/login') {

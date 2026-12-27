@@ -6,6 +6,8 @@ vendor/*/node_modules/
 npm-debug.log*
 .wb-demo/
 test/tmp/
+# npm 包发布产物：由 npm run build 生成，不入库。
+dist/
 .playwright-cli/
 output/
 config.json

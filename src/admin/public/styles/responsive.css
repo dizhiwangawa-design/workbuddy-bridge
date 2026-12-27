@@ -1,0 +1,27 @@
+/* 断点样式。必须最后加载，覆盖 dashboard.css 的栅格。 */
+  @media(max-width:1180px){
+    .kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+    .panels{grid-template-columns:minmax(0,1fr)}
+    .feed{max-height:260px}
+  }
+  @media(max-width:900px){
+    .api-grid{grid-template-columns:minmax(0,1fr);padding:0 11px}
+  }
+  @media(max-width:720px){
+    .wrap{padding:16px 13px 44px}
+    header{gap:10px}
+    .head-right{width:100%}
+    .seg{overflow-x:auto;width:100%;justify-content:flex-start}
+    .seg button{padding:5px 9px;font-size:12px}
+    .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+    .kpi{min-height:140px;padding:11px 12px 8px}
+    .kpi-v{font-size:20px}
+    .kpi-lines{font-size:10px}
+    .grid{grid-template-columns:minmax(0,1fr)}
+    .kpis2{gap:4px}
+    .heat-inner{gap:14px}
+    .heat-stats{grid-template-columns:repeat(2,1fr);gap:10px 24px}
+    .feed-row .mdl{max-width:36%}
+    .api-config-grid,.api-fields{grid-template-columns:minmax(0,1fr)}
+    .api-field.wide{grid-column:auto}
+  }
