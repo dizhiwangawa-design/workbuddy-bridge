@@ -932,9 +932,12 @@ test('管理页提供独立的 OpenAI 开关、Base URL 和接口地址', async 
   const html = await (await fetch(`${baseUrl}/admin`)).text();
   assert.match(html, /data-act="api-openai-toggle"/);
   assert.match(html, /data-act="api-copy-openai-endpoint"/);
-  assert.match(html, /Base URL/);
-  assert.match(html, /不要带 \/responses/);
-  assert.match(html, /\/v1\/models/);
+  // 地址卡片由拆分后的纯渲染模块生成，页面负责加载它。
+  assert.match(html, /\/admin\/assets\/scripts\/app\.js/);
+  const endpoints = await (await fetch(`${baseUrl}/admin/assets/scripts/endpoints.js`)).text();
+  assert.match(endpoints, /Base URL/);
+  assert.match(endpoints, /不要带 \/responses/);
+  assert.match(endpoints, /\/v1\/models/);
   assert.match(html, /id="api-responses-persistence-switch"/);
   assert.match(html, /id="api-responses-nudge-switch"/);
   assert.match(html, /Responses 持久化/);
