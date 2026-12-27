@@ -138,7 +138,7 @@ function parseOptions(options) {
     dsmlMaxBufferBytes: Number(options.dsmlMaxBufferBytes || 2 * 1024 * 1024),
     firstByteTimeoutMs: Number(options.firstByteTimeoutMs || 60000),
     idleTimeoutMs: Number(options.idleTimeoutMs || 120000),
-    finishGraceMs: Number(options.finishGraceMs || 2000),
+    finishGraceMs: Number(options.finishGraceMs || 5000),
     totalTimeoutMs: Number(options.totalTimeoutMs || 600000),
   };
   return config;

@@ -649,8 +649,12 @@ export function createAnthropicRuntime({
       totalTimer.unref?.();
     }
 
+    // 可续期：上游发了 finish_reason 之后常常还会补 usage 帧和 [DONE]，
+    // 只按「首个 finish_reason 之后固定 N 毫秒」切断，会把还在供数的尾巴截断，
+    // token 记账因此退化成 bytes/3 估算。只要还有 chunk 到达就重新计时。
     function armFinishGrace() {
-      if (graceTimer || !config.finishGraceMs) return;
+      if (timeoutKind || !config.finishGraceMs) return;
+      clearTimeout(graceTimer);
       graceTimer = setTimeout(() => terminate('finish_grace'), config.finishGraceMs);
       graceTimer.unref?.();
     }
@@ -859,6 +863,8 @@ export function createAnthropicRuntime({
         clearTimeout(firstByteTimer);
         resetIdle();
         processSseEvents(parser.feed(read.value));
+        // 尾巴还在供数就续期，避免把 trailing usage 帧切掉。
+        if (finishReason) armFinishGrace();
       }
       return cleanEof;
     }

@@ -517,6 +517,74 @@ test('收到 finish_reason 后无需等待 [DONE]，宽限到期即正常结束'
   assert.equal(inflight('api-a'), 0);
 });
 
+test('finish_reason 之后仍在供数时不按静默宽限切断', async (t) => {
+  // 宽限以前只武装一次、从不续期，于是上游在 finish_reason 之后继续补帧时
+  // 会被截断，usage 帧永远到不了。这里 100ms 远小于下面 12 × 40ms 的尾巴。
+  const { baseUrl } = await startFixture(t, async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"head"},"finish_reason":"stop"}]}\n\n');
+    res.flushHeaders();
+    for (let index = 0; index < 12; index += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      res.write('data: {"choices":[{"delta":{"content":"tail"}}]}\n\n');
+    }
+    res.end(
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":42}}\n\n'
+      + 'data: [DONE]\n\n',
+    );
+  }, {
+    config: { firstByteTimeoutMs: 2000, idleTimeoutMs: 5000, finishGraceMs: 100 },
+  });
+
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 128,
+      messages: [{ role: 'user', content: 'tail' }],
+      stream: true,
+    }),
+  });
+  const { events } = await parseResponse(response);
+  const text = events
+    .filter((event) => event.event === 'content_block_delta' && event.data.delta?.type === 'text_delta')
+    .map((event) => event.data.delta.text)
+    .join('');
+  // 十二帧尾巴必须全部送达：还在供数就续期。
+  assert.equal(text, `head${'tail'.repeat(12)}`);
+  // usage 帧要按上报值记录，而不是退化成 bytes/3 估算。
+  const delta = events.find((event) => event.event === 'message_delta');
+  assert.equal(delta.data.usage.output_tokens, 42);
+});
+
+test('纯静默时宽限仍然切断，不会挂死', async (t) => {
+  // 续期不能把宽限变成「永远等」。
+  const { baseUrl } = await startFixture(t, async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"only"},"finish_reason":"stop"}]}\n\n');
+    res.flushHeaders();
+    // 之后彻底安静。
+  }, {
+    config: { firstByteTimeoutMs: 2000, idleTimeoutMs: 10000, finishGraceMs: 120 },
+  });
+
+  const started = Date.now();
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'deepseek-v4.1-flash',
+      max_tokens: 128,
+      messages: [{ role: 'user', content: 'silent' }],
+      stream: true,
+    }),
+  });
+  const { events } = await parseResponse(response);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `took ${elapsed}ms, grace should have closed the stream`);
+  assert.equal(events.filter((event) => event.event === 'message_stop').length, 1);
+});
 test('count_tokens 不调用上游并明确返回保守估算标记', async (t) => {
   let upstreamCalls = 0;
   const { baseUrl } = await startFixture(t, async (_req, res) => {

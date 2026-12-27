@@ -38,7 +38,7 @@ test('API 兼容默认开启 Anthropic，并保留 OpenAI 关闭', async () => {
   assert.equal(config.dsmlMaxBufferBytes, 2097152);
   assert.equal(config.firstByteTimeoutMs, 60000);
   assert.equal(config.idleTimeoutMs, 120000);
-  assert.equal(config.finishGraceMs, 2000);
+  assert.equal(config.finishGraceMs, 5000);
   // 0 是合法值（"不排队，立刻 503"），默认值必须大于 0。
   assert.equal(config.queueWaitMs, 5000);
   assert.equal(config.totalTimeoutMs, 600000);

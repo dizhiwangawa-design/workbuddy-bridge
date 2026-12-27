@@ -78,7 +78,7 @@ export function defaultConfig() {
       dsmlMaxBufferBytes: 2 * 1024 * 1024,
       firstByteTimeoutMs: 60000,
       idleTimeoutMs: 120000,
-      finishGraceMs: 2000,
+      finishGraceMs: 5000,
       // 号池并发满时先排队等这么久再回 503；0 表示照旧立刻失败。
       queueWaitMs: 5000,
       totalTimeoutMs: 600000,

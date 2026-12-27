@@ -2,10 +2,9 @@
  * 一次请求的定时器板：首字、空闲、总预算、finish grace、keepalive。
  *
  * 这部分以前散在 setupAttempt 的闭包里，靠 5 个 `let` 变量和「clear 之后必须置空」
- * 的口头约定维持。置空不是洁癖：`applyDocument` 用 `!finishGraceTimer` 判断
- * 「这一轮还没武装过 grace」，只 clearTimeout 不置空，续跑轮看到残留的 Timer 就
- * 永不武装，请求要挂到 idleTimeout 才收尾。把这条不变量关进模块，外部只能通过
- * 方法操作，不再有漏置空的可能。
+ * 的口头约定维持。把这条不变量关进模块，外部只能通过方法操作，不再有漏置空的
+ * 可能；`armFinishGrace` 每次调用都会重新计时，因为上游在 finish_reason 之后
+ * 仍可能继续供数（usage 帧 / [DONE]）。
  */
 
 import { runtimeError } from './errors.ts';
@@ -26,7 +25,7 @@ export interface DeadlineTimers {
   /** 总预算到期时刻只取一次，续跑复用它，而不是给第二轮一份新预算。 */
   armTotal(): void;
   resetIdle(): void;
-  /** 收到 finish_reason 后给上游一点收尾时间；已武装过则不再重复。 */
+  /** 收到 finish_reason 后给上游一点收尾时间；每次调用都续期。 */
   armFinishGrace(onGrace: () => void): void;
   startKeepalive(everyMs: number, onPing: () => void): void;
   clear(): void;
@@ -92,7 +91,8 @@ export function createDeadlineTimers({
     },
 
     armFinishGrace(onGrace) {
-      if (finishGraceTimer) return;
+      // 可续期：尾巴还在供数就重新计时，静默才让宽限到期切断。
+      clearTimer(finishGraceTimer);
       finishGraceTimer = setTimeout(onGrace, config.finishGraceMs || 0);
       finishGraceTimer.unref?.();
     },
