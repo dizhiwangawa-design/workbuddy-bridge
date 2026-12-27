@@ -161,7 +161,6 @@ export function runTask(options = {}) {
           subtype: evt.subtype,
           isError: evt.is_error,
           numTurns: evt.num_turns,
-          costUsd: evt.total_cost_usd,
           durationApiMs: evt.duration_api_ms,
           // 号池按这两个字段记账：token 比请求数更能反映真实负载
           usage: evt.usage,

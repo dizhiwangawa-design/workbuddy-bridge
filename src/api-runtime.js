@@ -43,7 +43,10 @@ import {
   refreshAccountCredentials,
 } from './auth-store.js';
 import {
+  acquire as acquireLeaseDefault,
+  beginLease,
   beginTask,
+  createLeaseAcquirer,
   endTask,
   loadPool,
   markPoolDirty,
@@ -411,6 +414,7 @@ export function createAnthropicRuntime({
   reasoningCatalogue = null,
   logWarn = warn,
   readCredentials = readAccountCredentials,
+  acquire = acquireLeaseDefault,
   pick = pickAccount,
   begin = beginTask,
   end = endTask,
@@ -422,16 +426,40 @@ export function createAnthropicRuntime({
   cancelPersistence = createResponsesStore({ now }),
 } = {}) {
   const keepaliveMs = effectiveKeepaliveMs(injectedKeepaliveMs);
+  // 新路径统一走租约；测试注入旧的 pick/begin/end 时用适配层包一层。
+  const acquireAccount = acquire !== acquireLeaseDefault
+    ? acquire
+    : ((pick !== pickAccount || begin !== beginTask || end !== endTask)
+      ? createLeaseAcquirer({ pick, begin, end })
+      : acquireLeaseDefault);
+
+  /**
+   * 探针第二轮是同一账号的独立计费请求，记账来源必须与第一轮相同。
+   *
+   * 注入 pick/begin/end 或自建 acquire 时走它的 forAccount，占位/结算才仍然落在
+   * 注入的 begin/end 上；若这里直接 beginLease，就会绕过注入，把默认号池额外记
+   * 一次账。老的自定义 acquire 是纯函数、没有 forAccount，只能退化为默认租约：
+   * 差别只是本进程多记一笔，不值得让一次连通性测试失败，所以只记日志不抛错。
+   */
+  function acquireProbeContinuationLease(account, model) {
+    if (typeof acquireAccount.forAccount === 'function') {
+      return acquireAccount.forAccount(account, { model });
+    }
+    debug('anthropic probe: acquire 未提供 forAccount，第二轮退化为默认租约（' + account + '）');
+    return { lease: beginLease(account, { model }) };
+  }
+
   async function executeAttempt({
     req,
     res,
     body,
     config,
     stream,
-    account,
+    lease,
     clientKey = null,
     interruptSignal = null,
   }) {
+    const account = lease.account;
     const requestId = `msg_${randomUUID()}`;
     // body 是 normalizeBody 的返回值，同时挂着 outbound body 与 requestBody 两份请求体；
     // 整个信封序列化会把同一份请求体算两遍，估算值虚高。只估真正发出去的那一份。
@@ -496,7 +524,7 @@ export function createAnthropicRuntime({
     function releaseLease(result) {
       if (leaseReleased) return;
       leaseReleased = true;
-      end(account, withClientKeyAttribution(result, clientKey, 'anthropic'));
+      lease.release(withClientKeyAttribution(result, clientKey, 'anthropic'));
     }
 
     function write(events) {
@@ -1433,9 +1461,9 @@ export function createAnthropicRuntime({
     const probeModel = config.defaultModel || 'deepseek-v4.1-flash';
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const picked = pick({ exclude: tried, model: probeModel });
-      if (!picked.name) break;
-      tried.push(picked.name);
+      const { lease } = acquireAccount({ exclude: tried, model: probeModel });
+      if (!lease) break;
+      tried.push(lease.account);
       let first;
       try {
         const firstBody = normalizeBody({
@@ -1452,7 +1480,7 @@ export function createAnthropicRuntime({
           body: firstBody,
           config,
           stream: false,
-          account: picked.name,
+          lease,
         });
         if (!first.ok || !first.responseBody) {
           lastFailure = first.error || new Error('Anthropic probe returned no response');
@@ -1488,14 +1516,15 @@ export function createAnthropicRuntime({
           ],
           tools: probeTools(),
         }, config);
-        begin(picked.name);
+        // 第二次探针是一次独立的计费请求：同一账号重新占位，且与第一轮同一个记账来源。
+        const secondLease = acquireProbeContinuationLease(lease.account, probeModel).lease;
         const second = await executeAttempt({
           req: probeRequest(),
           res: probeResponse(),
           body: secondBody,
           config,
           stream: false,
-          account: picked.name,
+          lease: secondLease,
         });
         if (!second.ok) {
           lastFailure = second.error || new Error('Anthropic probe continuation failed');
@@ -1504,7 +1533,7 @@ export function createAnthropicRuntime({
         }
         return {
           ok: true,
-          account: picked.name,
+          account: lease.account,
           durationMs: now() - startedAt,
           code: 'OK',
         };
@@ -1529,29 +1558,28 @@ export function createAnthropicRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const picked = pick({
+      const { lease, reason } = acquireAccount({
         exclude: tried,
         model: normalized.requestBody.model,
       });
-      if (!picked.name) {
+      if (!lease) {
         if (!tried.length) {
-          throw new ApiError(503, `号池里没有可用账号（${picked.reason}）`, {
+          throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
             type: 'overloaded_error',
             code: 'POOL_EMPTY',
           });
         }
         break;
       }
-      tried.push(picked.name);
-      debug(`anthropic api → ${picked.name}（第 ${attempt + 1} 次）`);
-      begin(picked.name);
+      tried.push(lease.account);
+      debug(`anthropic api → ${lease.account}（第 ${attempt + 1} 次）`);
       const result = await executeAttempt({
         req,
         res,
         body: normalized,
         config,
         stream: normalized.stream,
-        account: picked.name,
+        lease,
         clientKey,
         interruptSignal,
       });
@@ -1656,6 +1684,7 @@ export function createOpenAIRuntime({
   upstreamClient = createUpstreamClient(),
   reasoningCatalogue = null,
   readCredentials = readAccountCredentials,
+  acquire = acquireLeaseDefault,
   pick = pickAccount,
   begin = beginTask,
   end = endTask,
@@ -1667,16 +1696,23 @@ export function createOpenAIRuntime({
   cancelPersistence = createResponsesStore({ now }),
 } = {}) {
   const keepaliveMs = effectiveKeepaliveMs(injectedKeepaliveMs);
+  // 新路径统一走租约；测试注入旧的 pick/begin/end 时用适配层包一层。
+  const acquireAccount = acquire !== acquireLeaseDefault
+    ? acquire
+    : ((pick !== pickAccount || begin !== beginTask || end !== endTask)
+      ? createLeaseAcquirer({ pick, begin, end })
+      : acquireLeaseDefault);
 
   async function executeAttempt({
     req,
     res,
     body,
     config,
-    account,
+    lease,
     clientKey = null,
     interruptSignal = null,
   }) {
+    const account = lease.account;
     const startedAt = now();
     const inputEstimate = conservativeTokenEstimate(body.body);
     const controller = new AbortController();
@@ -1775,7 +1811,7 @@ export function createOpenAIRuntime({
     function releaseLease(result) {
       if (leaseReleased) return;
       leaseReleased = true;
-      end(account, withClientKeyAttribution(result, clientKey, 'openai_chat'));
+      lease.release(withClientKeyAttribution(result, clientKey, 'openai_chat'));
     }
 
     function onClientDisconnect() {
@@ -2604,26 +2640,25 @@ export function createOpenAIRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const picked = pick({ exclude: tried, model: normalized.model });
-      if (!picked.name) {
+      const { lease, reason } = acquireAccount({ exclude: tried, model: normalized.model });
+      if (!lease) {
         if (!tried.length) {
-          throw new ApiError(503, `号池里没有可用账号（${picked.reason}）`, {
+          throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
             type: 'service_unavailable',
             code: 'POOL_EMPTY',
           });
         }
         break;
       }
-      tried.push(picked.name);
-      debug(`openai api → ${picked.name}（第 ${attempt + 1} 次）`);
-      begin(picked.name);
+      tried.push(lease.account);
+      debug(`openai api → ${lease.account}（第 ${attempt + 1} 次）`);
       const result = await executeAttempt({
         interruptSignal,
         req,
         res,
         body: normalized,
         config,
-        account: picked.name,
+        lease,
         clientKey,
       });
       if (result.ok || result.started) return result;
@@ -2644,16 +2679,15 @@ export function createOpenAIRuntime({
     const tried = [];
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const picked = pick({ exclude: tried });
-      if (!picked.name) break;
-      tried.push(picked.name);
-      begin(picked.name);
+      const { lease } = acquireAccount({ exclude: tried });
+      if (!lease) break;
+      tried.push(lease.account);
       const startedAt = now();
       try {
-        let credentials = readCredentials(picked.name, { now: now() });
+        let credentials = readCredentials(lease.account, { now: now() });
         if (!credentials?.ok) throw new Error('no credentials');
         if (credentials.needsRefresh) {
-          const refreshed = await refreshAccountCredentials(picked.name, upstreamClient, {
+          const refreshed = await refreshAccountCredentials(lease.account, upstreamClient, {
             now: now(),
             refreshSkewMs: 0,
           });
@@ -2661,7 +2695,7 @@ export function createOpenAIRuntime({
         }
         const snapshot = reasoningCatalogue
           ? await reasoningCatalogue.snapshot({
-              accountId: picked.name,
+              accountId: lease.account,
               credentials,
               refresh,
             })
@@ -2670,7 +2704,7 @@ export function createOpenAIRuntime({
         const models = mapModelCatalogue(payload, {
           defaultModel: config.defaultModel,
         });
-        end(picked.name, {
+        lease.release({
           ok: true,
           code: 'OK',
           durationMs: now() - startedAt,
@@ -2685,8 +2719,8 @@ export function createOpenAIRuntime({
               : 'upstream',
         };
       } catch (error) {
-        debug(`OpenAI model catalogue from ${picked.name} failed: ${error.message}`);
-        end(picked.name, {
+        debug(`OpenAI model catalogue from ${lease.account} failed: ${error.message}`);
+        lease.release({
           ok: false,
           code: 'UPSTREAM_ERROR',
           error: error.message,
