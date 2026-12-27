@@ -196,7 +196,10 @@ function acquirePicked({
  * 150 → 300 → 600 → 800（封顶），5 秒内约 6 次，不会变成同步 I/O 风暴。
  * timer unref 让调用方退出时不被这里拖住。
  */
-export async function waitForBusyAccount(acquirer, options, {
+export async function waitForBusyAccount(
+  acquirer: (opts: AccountAcquireOptions) => AccountAcquireResult,
+  options: AccountAcquireOptions,
+  {
   initial,
   queueWaitMs = 0,
   firstPollMs = 150,
