@@ -606,7 +606,8 @@ wb http --port 7666   # 管理页默认 http://127.0.0.1:7666/admin
 - 流式响应、工具调用、通道兼容清洗的运行时开关；OpenAI Chat 在关闭流式后会对 `stream:true` 返回 `400 streaming_disabled`；
 - Responses 持久化与续跑提示的独立开关；OpenAI 关闭时二者不可用，持久化关闭时续跑提示不可用；
 - Anthropic `thinking` 与 OpenAI `reasoning_effort`：按所选账号和 endpoint 的模型目录归一化档位，`/v1/models` 与请求转发读取同一份目录快照；
-- 上游地址、默认模型（默认 `deepseek-v4.1-flash`）和首字节 / 空闲 / 总超时；DSML 扫描上限由 `config.json` 的 `apiCompat.dsmlMaxBufferBytes` 配置；
+- 上游地址、默认模型（默认 `deepseek-v4.1-flash`）和首字节 / 空闲 / 总超时 / 排队等待；DSML 扫描上限由 `config.json` 的 `apiCompat.dsmlMaxBufferBytes` 配置；
+- 排队等待 `queueWaitMs`（默认 5000）决定号池并发满时的处理：先在这段时间内退避重试选号，仍无可用账号才回 `503 POOL_EMPTY`；填 0 恢复「立刻失败」；
 - 鉴权策略：所有连接要求 Key、远程连接要求 Key、信任反向代理；
 - 客户端 Key 生成、全部重置、明文一次性查看 / 复制、掩码列表和删除；
 - “测试 OpenAI 文本”和“测试 Anthropic 工具”：两者都走实际 runtime 与号池租约；Anthropic 测试执行一次 `tool_use` → `tool_result` 两轮探测，结果只显示 `ok`、账号、耗时和错误码，不显示提示词、token、完整 Key 或工具原文。
@@ -893,6 +894,7 @@ wb login --site ioa         # 腾讯内网
     "firstByteTimeoutMs": 60000,
     "idleTimeoutMs": 120000,
     "finishGraceMs": 2000,
+    "queueWaitMs": 5000,
     "totalTimeoutMs": 600000
   }
 }

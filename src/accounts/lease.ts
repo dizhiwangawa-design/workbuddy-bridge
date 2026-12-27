@@ -55,6 +55,7 @@ export interface AccountAcquireResult {
   lease: AccountLease | null;
   reason?: string;
   retryAt?: number;
+  retryableNow?: boolean;
   strategy?: string;
 }
 
@@ -160,7 +161,12 @@ function acquirePicked({
 }: AccountAcquireOptions = {}): AccountAcquireResult {
   const picked = pickAccount({ exclude, strategy, model, now });
   if (!picked.name) {
-    return { lease: null, reason: picked.reason, retryAt: picked.retryAt };
+    return {
+      lease: null,
+      reason: picked.reason,
+      retryAt: picked.retryAt,
+      retryableNow: picked.retryableNow,
+    };
   }
   return {
     lease: beginLease(picked.name, { model: model || '' }),
@@ -176,6 +182,50 @@ function acquirePicked({
  * `forAccount` 不是「再选一次号」，而是「就用这个号再占一次位」：它不经过
  * pickAccount，所以第二个请求不会被并发/冷却换成别的账号。
  */
+/**
+ * 并发满时排队等待，而不是立刻 503。
+ *
+ * 只有「还有账号只是并发满」时才值得等：冷却和未登录不会因为多等几秒而变好。
+ * 等待上限来自 apiCompat.queueWaitMs，0 或缺失时保持旧行为。
+ *
+ * 调用方先同步取一次，只在拿到 retryableNow 时才 await 本函数；有号的常规路径
+ * 因此一次微任务都不多让，不会改变「请求刚发出就被 abort」这类时序（中断监听是
+ * 在进入执行阶段后才注册的，多一次 await 就会漏掉它）。
+ *
+ * 每轮都重跑 acquirer（内部会 syncPool 读盘），因此用指数退避：
+ * 150 → 300 → 600 → 800（封顶），5 秒内约 6 次，不会变成同步 I/O 风暴。
+ * timer unref 让调用方退出时不被这里拖住。
+ */
+export async function waitForBusyAccount(
+  acquirer: (opts: AccountAcquireOptions) => AccountAcquireResult,
+  options: AccountAcquireOptions,
+  {
+  initial,
+  queueWaitMs = 0,
+  firstPollMs = 150,
+  maxPollMs = 800,
+}: {
+  initial?: AccountAcquireResult;
+  queueWaitMs?: number;
+  firstPollMs?: number;
+  maxPollMs?: number;
+} = {}): Promise<AccountAcquireResult> {
+  const budget = Math.max(0, Number(queueWaitMs) || 0);
+  if (!budget) return initial || acquirer(options);
+  const deadline = Date.now() + budget;
+  let wait = Math.min(firstPollMs, budget);
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, wait);
+      timer.unref?.();
+    });
+    const acquired = acquirer(options);
+    if (acquired.lease || !acquired.retryableNow) return acquired;
+    wait = Math.min(wait * 2, maxPollMs);
+  }
+  return acquirer(options);
+}
+
 export const acquire: AccountAcquirer = Object.assign(acquirePicked, {
   forAccount(
     account: string,
@@ -221,7 +271,14 @@ export function createLeaseAcquirer({
   return Object.assign(
     ({ model, exclude = [], strategy }: AccountAcquireOptions = {}): AccountAcquireResult => {
       const picked = pick({ exclude, model, strategy });
-      if (!picked?.name) return { lease: null, reason: picked?.reason, retryAt: picked?.retryAt };
+      if (!picked?.name) {
+        return {
+          lease: null,
+          reason: picked?.reason,
+          retryAt: picked?.retryAt,
+          retryableNow: picked?.retryableNow,
+        };
+      }
       return { lease: leaseFor(picked.name, model || ''), strategy: picked.strategy };
     },
     {

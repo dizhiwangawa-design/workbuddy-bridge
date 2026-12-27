@@ -13,6 +13,7 @@ import {
   loadPool,
   markPoolDirty,
   pickAccount,
+  waitForBusyAccount,
 } from './pool.js';
 import { recordContinuation, recordWithholdReason } from './stats.js';
 import { createUpstreamClient } from './upstream-client.js';
@@ -137,7 +138,7 @@ function parseOptions(options) {
     dsmlMaxBufferBytes: Number(options.dsmlMaxBufferBytes || 2 * 1024 * 1024),
     firstByteTimeoutMs: Number(options.firstByteTimeoutMs || 60000),
     idleTimeoutMs: Number(options.idleTimeoutMs || 120000),
-    finishGraceMs: Number(options.finishGraceMs || 2000),
+    finishGraceMs: Number(options.finishGraceMs || 5000),
     totalTimeoutMs: Number(options.totalTimeoutMs || 600000),
   };
   return config;
@@ -1922,7 +1923,14 @@ export function createResponsesRuntime(options = {}) {
         if (account) {
           lease = leaseForAccount(account);
         } else {
-          const acquired = acquireAccount({ model: prepared.model });
+          let acquired = acquireAccount({ model: prepared.model });
+          // 并发满时排队等一会儿再判失败；有号路径不同让微任务。
+          if (!acquired.lease && acquired.retryableNow) {
+            acquired = await waitForBusyAccount(acquireAccount, { model: prepared.model }, {
+              initial: acquired,
+              queueWaitMs: config?.queueWaitMs,
+            });
+          }
           // 选号失败时还没持有租约，不能凭空 release。
           if (!acquired.lease) throw new ApiError(503, '号池没有可用账号', {
             type: 'service_unavailable',
@@ -1974,7 +1982,14 @@ export function createResponsesRuntime(options = {}) {
     const tried = [];
     let last = null;
     for (let attempt = 0; attempt < Math.max(1, Math.min(pool.maxAttempts || 3, 5)); attempt += 1) {
-      const { lease } = acquireAccount({ exclude: tried, model: prepared.model });
+      let acquired = acquireAccount({ exclude: tried, model: prepared.model });
+      if (!acquired.lease && acquired.retryableNow) {
+        acquired = await waitForBusyAccount(acquireAccount, {
+          exclude: tried,
+          model: prepared.model,
+        }, { initial: acquired, queueWaitMs: config?.queueWaitMs });
+      }
+      const { lease } = acquired;
       if (!lease) {
         if (!tried.length) throw new ApiError(503, '号池没有可用账号', {
           type: 'service_unavailable',

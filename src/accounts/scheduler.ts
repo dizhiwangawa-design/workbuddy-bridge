@@ -48,7 +48,7 @@ export function pickAccount(
     now = Date.now(),
     model,
   }: { exclude?: string[]; strategy?: string; now?: number; model?: string } = {},
-): { name: string | null; reason?: string; retryAt?: number; strategy?: string } {
+): { name: string | null; reason?: string; retryAt?: number; retryableNow?: boolean; strategy?: string } {
   const pool = syncPool();
   const strat = strategy || pool.strategy;
   const rows: any[] = [];
@@ -84,6 +84,9 @@ export function pickAccount(
       name: null,
       reason: blocked.map((r) => `${r.name}: ${r.avail.reason}`).join('；') || '池中没有账号',
       retryAt: cooling.length ? Math.min(...cooling) : 0,
+      // 「并发满」会自己结束，等一会儿可能就有号；冷却和未登录不会因为等待而变好。
+      // 用 some 而不是 every：池里同时混着冷却账号时，忙完的那个仍然值得等。
+      retryableNow: blocked.some((r) => r.avail.kind === 'busy'),
     };
   }
 

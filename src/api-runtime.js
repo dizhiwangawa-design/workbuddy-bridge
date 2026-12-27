@@ -51,6 +51,7 @@ import {
   loadPool,
   markPoolDirty,
   pickAccount,
+  waitForBusyAccount,
 } from './pool.js';
 import { recordContinuation } from './stats.js';
 import { createUpstreamClient } from './upstream-client.js';
@@ -648,8 +649,12 @@ export function createAnthropicRuntime({
       totalTimer.unref?.();
     }
 
+    // 可续期：上游发了 finish_reason 之后常常还会补 usage 帧和 [DONE]，
+    // 只按「首个 finish_reason 之后固定 N 毫秒」切断，会把还在供数的尾巴截断，
+    // token 记账因此退化成 bytes/3 估算。只要还有 chunk 到达就重新计时。
     function armFinishGrace() {
-      if (graceTimer || !config.finishGraceMs) return;
+      if (timeoutKind || !config.finishGraceMs) return;
+      clearTimeout(graceTimer);
       graceTimer = setTimeout(() => terminate('finish_grace'), config.finishGraceMs);
       graceTimer.unref?.();
     }
@@ -858,6 +863,8 @@ export function createAnthropicRuntime({
         clearTimeout(firstByteTimer);
         resetIdle();
         processSseEvents(parser.feed(read.value));
+        // 尾巴还在供数就续期，避免把 trailing usage 帧切掉。
+        if (finishReason) armFinishGrace();
       }
       return cleanEof;
     }
@@ -1558,10 +1565,17 @@ export function createAnthropicRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const { lease, reason } = acquireAccount({
-        exclude: tried,
-        model: normalized.requestBody.model,
-      });
+      let acquired = acquireAccount({ exclude: tried, model: normalized.requestBody.model });
+      // 并发满时排队等一会儿；冷却/未登录不会因为等待而变好。
+      // 有号的常规路径不进这个分支，因此不会多让出一个微任务（中断监听是在
+      // 进入执行阶段后才注册的，多一次 await 就会漏掉它）。
+      if (!acquired.lease && acquired.retryableNow) {
+        acquired = await waitForBusyAccount(acquireAccount, {
+          exclude: tried,
+          model: normalized.requestBody.model,
+        }, { initial: acquired, queueWaitMs: config?.queueWaitMs });
+      }
+      const { lease, reason } = acquired;
       if (!lease) {
         if (!tried.length) {
           throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
@@ -2640,7 +2654,14 @@ export function createOpenAIRuntime({
     let lastFailure = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      const { lease, reason } = acquireAccount({ exclude: tried, model: normalized.model });
+      let acquired = acquireAccount({ exclude: tried, model: normalized.model });
+      if (!acquired.lease && acquired.retryableNow) {
+        acquired = await waitForBusyAccount(acquireAccount, {
+          exclude: tried,
+          model: normalized.model,
+        }, { initial: acquired, queueWaitMs: config?.queueWaitMs });
+      }
+      const { lease, reason } = acquired;
       if (!lease) {
         if (!tried.length) {
           throw new ApiError(503, `号池里没有可用账号（${reason}）`, {

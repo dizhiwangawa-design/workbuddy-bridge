@@ -84,6 +84,8 @@ async function withBridge(fn, upstreamUrl) {
     firstByteTimeoutMs: 2000,
     idleTimeoutMs: 3000,
     finishGraceMs: 100,
+    // 这个用例断言的是并发槽位上限，不是排队策略：把等待钉成 0，满了立刻 503。
+    queueWaitMs: 0,
     totalTimeoutMs: 10000,
   });
   const bridge = await startHttpServer({ port: 0, host: '127.0.0.1' });
