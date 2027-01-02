@@ -1,7 +1,9 @@
 # 新管理控制台接入与替换交接文档
 
-本文是把 `feat/admin-console-integration` 分支上的新管理界面**真正接入并替换原项目 `/admin` 管理界面**的可执行步骤与验收标准。
-目标读者：在主仓库执行合并、构建、重启服务并验收的维护者。
+本文是当初把 `feat/admin-console-integration` 分支上的新管理界面**真正接入并替换原项目 `/admin` 管理界面**的可执行步骤与验收标准。
+目标读者：在主仓库执行构建、重启服务并验收的维护者。
+
+> **状态（1.0.0 已合入）：** 新界面连同 4 项曲线修复已压缩为单个提交 `6fa09a1` 合入 `main` 并推送，旧版 `scripts/*.js` 与旧 demo 均已删除。下文的「合并分支」步骤仅保留为历史记录：分支 `feat/admin-console-integration` 已在本地删除，仓库现在只剩 `main` 一个远端分支。
 
 > 约定：下文 `<REPO>` 指代主仓库根目录（本机为 `/mnt/windata/awa/workbuddy-bridge`）。
 > 所有命令都在 `<REPO>` 执行。本文**不包含**任何远端推送操作；如需推 GitHub/远端，由维护者自行决定。
@@ -138,7 +140,7 @@ WB_ADMIN_TOKEN='<你的令牌>' node dist/bin/wb.js admin --port 7667 --host 0.0
 | --- | --- |
 | `npm run typecheck` | 0 error |
 | `node test/run.mjs` | 63 通过 |
-| `node test/api/admin-console-contract.test.mjs` | 10 通过（含模块图执行、静态契约与图表契约） |
+| `node test/api/admin-console-contract.test.mjs` | 12 通过（含模块图执行、静态契约、图表契约与刻度稀疏化） |
 | `node test/api/classifier-settings.test.mjs` | 3 通过（PATCH 读写、端到端兜底、前端预览与草稿保护） |
 | `node test/api/turn-architecture.test.mjs` | 14 通过（脚本图具名导出护栏） |
 | `node test/api/login-sms-api.test.mjs` | 全通过 |
@@ -147,10 +149,7 @@ WB_ADMIN_TOKEN='<你的令牌>' node dist/bin/wb.js admin --port 7667 --host 0.0
 | `npm run build` | 构建成功，`dist/` 无 `.ts` |
 | `npm run test:package` | 1 通过 |
 
-运行 `node test/api/run.mjs` 时，以下 3 项是与本界面**无关的既有基线问题**，不作为接入阻断：
-- `dsh-stats-patch.test.mjs`：缺外部包 `@deepseek-ai/dsh-llm`；
-- `slow-reader.test.mjs`：`peakRssBytes` 超过 160 MB 阈值；
-- `stream-control.test.mjs` 中 `observer 收到合法 Pong 后继续周期 Ping...`：`pingMs:15` 时序敏感。
+当前基线（1.0.0 实测）：`node test/api/run.mjs` 除依赖外部包 `@deepseek-ai/dsh-llm` 的 `dsh-stats-patch.test.mjs` 外，65 个文件 / 806 项全绿。未安装该依赖时它在导入阶段失败，与改动无关。
 
 ### 4.2 浏览器人工验收（必须逐项通过）
 

@@ -18,7 +18,7 @@ import { runCheckin, checkinBaseUrl } from './checkin/index.ts';
 import { terminalQr, pngDataUrl } from './qr.js';
 import { info, error } from './log.js';
 
-const VERSION = '0.4.0';
+const VERSION = '1.0.0';
 
 function text(s) {
   return { type: 'text', text: String(s) };

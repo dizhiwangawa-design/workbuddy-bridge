@@ -20,7 +20,7 @@ import {
 import { loadConfig, saveConfig, BRIDGE_HOME, ensureBridgeDirs } from '../src/paths.js';
 import { runCheckin, checkinBaseUrl } from '../src/checkin/index.ts';
 
-const VERSION = '0.4.0';
+const VERSION = '1.0.0';
 
 const C = {
   dim: (s) => `\x1b[2m${s}\x1b[0m`,

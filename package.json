@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-bridge",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "description": "WorkBuddy 多账号桥接：MCP 子 Agent、Anthropic Messages、OpenAI Chat/Responses 与共享号池",
   "type": "module",
   "license": "MIT",

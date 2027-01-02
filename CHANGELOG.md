@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 — 2027-01-02
 
 ### Docs
 
+- 发布 1.0.0：`package.json` / `package-lock.json` 与 CLI、服务端、管理页显示版本同步升到 `1.0.0`。
+- README 精简为入口页（约 160 行）：快速开始、架构图、文档索引与管理界面概览；协议、号池、登录、配置、安全、FAQ、开发与 wire-shape 等长文拆到 `docs/` 下独立文档并由索引链接；首图换成新五视图控制台截图 `assets/pool-dashboard.png`。
 - 新增 [`docs/admin-console-handoff.md`](docs/admin-console-handoff.md)：新管理控制台替换原 `/admin` 的可执行接入步骤、自动化门禁与浏览器验收标准、回滚方案与排障速查。
 
 ### Fixed

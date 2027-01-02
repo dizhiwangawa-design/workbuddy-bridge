@@ -29,7 +29,7 @@ Monorepo、没有前端构建产物。注释与文档用中文，标识符用英
   ```bash
   npm run typecheck          # 类型
   node test/run.mjs          # 单元 / CLI 行为（当前 63 项）
-  node test/api/run.mjs      # 协议与运行时（当前 61 个文件 / 761 项，不含 dsh-stats-patch，较慢）
+  node test/api/run.mjs      # 协议与运行时（当前 65 个文件 / 806 项，不含 dsh-stats-patch，较慢）
   npm test                   # 以上三件事串起来
   npm run build              # tsc 产出 dist/（发布形态）
   npm run test:package       # 真实 npm pack → 临时 node_modules → 启动 CLI
@@ -38,7 +38,7 @@ Monorepo、没有前端构建产物。注释与文档用中文，标识符用英
   `npm run build` 与 `npm run test:package` 只在发布相关改动时跑，但**发布前必须跑
   `test:package`**：它真的打包、解包并启动 CLI，是唯一能证明发布包可用的门禁。
 - 浏览器冒烟（可选，改管理页时用）：起一个带令牌的临时服务，打开
-  `/admin?token=…`，确认 console 无报错、KPI/图表/号池/API 四块都渲染。
+  `/admin?token=…`，确认 console 无报错、五视图（总览 / 账号池 / API 网关 / 实时请求 / 活跃热力）都渲染。
 - 发布前必须跑 `npm run test:package`：真的 `npm pack`、解包到临时 `node_modules`
   并启动 CLI。`npm pack --dry-run` 只列文件清单，不证明可用；管理页静态资源由
   `build` 复制到 `dist/src/admin/public`。
@@ -168,7 +168,7 @@ src/
 - 新增域模块必须更新 `turn-architecture` 边界用例；新增静态资源必须同步
   `public/index.html` 引用（测试会校验「引用的文件都存在」）。
 - 当前基线：`node test/run.mjs` 63 项全绿；`node test/api/run.mjs` 除依赖外部包
-  `@deepseek-ai/dsh-llm` 的 `dsh-stats-patch.test.mjs` 外，60 个文件 / 761 项 `fail 0`
+  `@deepseek-ai/dsh-llm` 的 `dsh-stats-patch.test.mjs` 外，65 个文件 / 806 项 `fail 0`
   （未安装该依赖时该文件会在导入阶段失败，先确认与改动无关）。低于这个基线视为回归。
 
 改动的专项检查：
