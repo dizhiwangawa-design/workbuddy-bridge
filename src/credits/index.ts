@@ -37,3 +37,17 @@ export {
   refreshCredits,
 } from './service.ts';
 export type { CreditsOptions } from './service.ts';
+export {
+  CREDIT_HISTORY_DAYS,
+  CREDIT_HISTORY_HOUR_DAYS,
+  emptyCreditHistory,
+  normalizeCreditHistory,
+  recordCreditSnapshot,
+  buildCreditUsageReport,
+} from './history.ts';
+export type {
+  CreditUsageAccountReport,
+  CreditUsageHistory,
+  CreditUsagePoint,
+  CreditUsageReport,
+} from './history.ts';

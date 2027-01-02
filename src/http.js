@@ -1,13 +1,13 @@
 import http from 'node:http';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { getSession, latestSession, listSessions, startLogin } from './login.js';
+import { getSession, latestSession, listSessions, startLogin, startSmsLogin, sendSmsCode, verifySmsLogin } from './login/index.ts';
 import { pngDataUrl } from './qr.js';
 import { createServer } from './server.js';
 import { adminAsset, adminPage } from './admin.js';
-import { probeAccount } from './dispatch.js';
+import { probeDirectAccount } from './admin/index.ts';
 import { poolView, resetCooldown, setStrategy, updateAccount, loadPool } from './pool.js';
 import { runCheckin } from './checkin/index.ts';
-import { refreshCredits } from './credits/index.ts';
+import { buildCreditUsageReport, refreshCredits } from './credits/index.ts';
 import { buildStats, RANGES } from './stats.js';
 import { BRIDGE_HOME } from './paths.js';
 import { ensureAccount, removeAccount } from './accounts.js';
@@ -49,6 +49,7 @@ function page(sessionId, initial, embed = false) {
   @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
   .link{word-break:break-all;font-size:12px;color:var(--muted);margin-top:14px;line-height:1.5}
   .link a{color:var(--brand)}
+  .err{margin-top:10px;color:#ef4444;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-word}
   .meta{margin-top:18px;padding-top:14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);
         display:grid;gap:6px}
   code{background:rgba(127,127,127,.12);padding:1px 6px;border-radius:6px;font-size:12px}
@@ -58,14 +59,15 @@ function page(sessionId, initial, embed = false) {
 </style></head>
 <body class="${embed ? 'embed' : ''}"><div class="card">
   <h1>WorkBuddy 扫码登录</h1>
-  <p>用 WorkBuddy / 微信扫下面的二维码完成授权，页面会自动更新状态。</p>
+  <p>用 WorkBuddy / 微信扫码，或打开下方链接在官方登录页用手机号验证码授权；页面会自动更新状态。</p>
   <div class="qr"><img id="qr" alt="登录二维码" src=""/></div>
   <div class="status"><span class="dot" id="dot"></span><span id="st">正在获取二维码…</span></div>
+  <div class="err" id="err"></div>
   <div class="link" id="link"></div>
   <div class="meta">
     <div>账号：<code id="acc"></code></div>
     <div>会话：<code id="sid"></code></div>
-    <div>状态机：starting → choosing_method → waiting_scan → authorized</div>
+    <div>状态机：starting → waiting_scan → authorized</div>
   </div>
 </div>
 <script>
@@ -77,20 +79,21 @@ function paint(d){
   data=d;
   $('acc').textContent=d.account||'-';
   $('sid').textContent=d.id||SID;
-  const map={starting:'正在启动登录…',choosing_method:'正在选择登录方式…',waiting_scan:'等待扫码授权',
-             authorized:'已登录，可以回到 Agent 继续',already_logged_in:'该账号已登录',failed:'登录失败',
-             timeout:'二维码已过期',cancelled:'已取消'};
+  const map={starting:'正在申请登录链接…',waiting_scan:'等待扫码或打开登录页授权',
+             authorized:'已登录，可以回到 Agent 继续',failed:'登录失败',
+             timeout:'登录链接已过期',cancelled:'已取消'};
   $('st').textContent=map[d.status]||d.status;
-  const dot=$('dot'); dot.className='dot'+(d.status==='authorized'||d.status==='already_logged_in'?' ok':(d.status==='failed'||d.status==='timeout'?' bad':''));
+  const dot=$('dot'); dot.className='dot'+(d.status==='authorized'?' ok':(d.status==='failed'||d.status==='timeout'?' bad':''));
   if(d.url&&!$('qr').dataset.loaded){ $('qr').src='/api/qr/'+SID; $('qr').dataset.loaded='1';
     $('link').innerHTML='链接：<a href="'+d.url+'">'+d.url+'</a>'; }
+  $('err').textContent=d.error?String(d.error):'';
 }
 paint(data);
 async function tick(){
   try{
     const r=await fetch('/api/status/'+SID); const j=await r.json();
     if(j.ok) paint(j.session);
-    if(['authorized','failed','timeout','cancelled','already_logged_in'].includes(j.session?.status)) return;
+    if(['authorized','failed','timeout','cancelled'].includes(j.session?.status)) return;
   }catch(e){}
   setTimeout(tick,1500);
 }
@@ -209,6 +212,63 @@ function createAdminGate({ host, token }) {
   };
 }
 
+/** 管理页令牌引导页：401 仍保持 401，但提供本机已存令牌自动恢复 + 手动输入两个入口。 */
+function tokenPromptPage() {
+  return `<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>需要管理令牌 · WorkBuddy Bridge</title>
+<style>
+  :root{color-scheme:dark;--bg:#0b0d12;--card:#141720;--line:rgba(255,255,255,.1);--ink:#f2f4f8;--ink2:#a6adbc;--ink3:#6c7486;--accent:#4f7cff;--bad:#f25f66}
+  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(600px 300px at 50% 0%,rgba(79,124,255,.12),transparent),var(--bg);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;color:var(--ink);padding:20px}
+  .card{width:min(420px,100%);background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px 28px;box-shadow:0 24px 60px rgba(0,0,0,.45)}
+  .logo{width:42px;height:42px;border-radius:12px;background:rgba(79,124,255,.14);border:1px solid rgba(79,124,255,.3);display:grid;place-items:center;font-weight:700;color:#7a9eff;margin-bottom:18px;font-size:18px}
+  h1{margin:0 0 8px;font-size:19px;font-weight:650}p{margin:0 0 18px;font-size:13px;color:var(--ink2);line-height:1.6}
+  label{display:block;font-size:12px;color:var(--ink3);margin-bottom:7px;font-weight:550}
+  .row{display:flex;gap:8px}input{flex:1;height:40px;padding:0 12px;border-radius:10px;border:1px solid rgba(255,255,255,.15);background:#0e1017;color:var(--ink);font-family:ui-monospace,monospace;font-size:13px;outline:none}input:focus{border-color:var(--accent)}
+  button{height:40px;padding:0 18px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-weight:600;font-size:13.5px;cursor:pointer;white-space:nowrap}button:hover{filter:brightness(1.08)}button:disabled{opacity:.6;cursor:wait}
+  .err{margin-top:12px;color:var(--bad);font-size:12px;min-height:18px}
+  .hint{margin-top:16px;padding-top:14px;border-top:1px solid var(--line);font-size:11.5px;color:var(--ink3);line-height:1.6}code{font-family:ui-monospace,monospace;background:rgba(255,255,255,.06);padding:1px 5px;border-radius:4px;color:var(--ink2)}
+</style></head>
+<body><div class="card">
+  <div class="logo">W</div>
+  <h1 id="t-title">需要管理令牌</h1>
+  <p id="t-desc">首次打开管理页需要在地址后带 <code>?token=你的令牌</code>，或在下方输入令牌。验证通过后会记住在当前浏览器，之后刷新不再需要重新输入。</p>
+  <form id="t-form"><label for="t-input">管理令牌（WB_ADMIN_TOKEN）</label><div class="row"><input id="t-input" type="password" placeholder="粘贴管理令牌…" autocomplete="off" autofocus/><button type="submit" id="t-btn">进入</button></div><div class="err" id="t-err"></div></form>
+  <div class="hint">令牌只保存在你自己的浏览器本地，不会写入 URL 历史或发送给第三方；后续 API 请求一律通过请求头鉴权。</div>
+</div>
+<script>
+(function(){
+  var STORAGE_KEY = 'wb-admin-token';
+  function save(t){ try { localStorage.setItem(STORAGE_KEY, t); } catch(_){} }
+  function read(){ try { return localStorage.getItem(STORAGE_KEY) || ''; } catch(_){ return ''; } }
+  function clear(){ try { localStorage.removeItem(STORAGE_KEY); } catch(_){} }
+  function go(t){ location.replace('/admin?token=' + encodeURIComponent(t)); }
+  function verify(t, fromCache){
+    t = String(t || '').trim();
+    if (!t) { showErr('请输入管理令牌'); return; }
+    document.getElementById('t-btn').disabled = true;
+    fetch('/api/api-compat', { headers: { 'x-wb-token': t } }).then(function(r){
+      if (r.ok) { save(t); go(t); return; }
+      clear();
+      document.getElementById('t-btn').disabled = false;
+      showErr(fromCache ? '浏览器中保存的令牌已失效，请重新输入当前管理令牌。' : '令牌不正确，请核对 WB_ADMIN_TOKEN 后重试。');
+    }).catch(function(){
+      document.getElementById('t-btn').disabled = false;
+      showErr('无法连接管理服务，请稍后重试。');
+    });
+  }
+  function showErr(m){ document.getElementById('t-err').textContent = m; }
+  document.getElementById('t-form').addEventListener('submit', function(e){ e.preventDefault(); verify(document.getElementById('t-input').value, false); });
+  var saved = read();
+  if (saved) {
+    document.getElementById('t-title').textContent = '正在恢复登录…';
+    verify(saved, true);
+  }
+})();
+</script></body></html>`;
+}
+
 /**
  * 启动本地 HTTP 服务：
  *  - /login            → 最近一次登录
@@ -267,7 +327,7 @@ export async function startHttpServer({
       }
 
       if (p === '/' || p === '/admin') {
-        if (!admin.allowsPage(req, url)) return send(res, 401, '需要管理令牌：?token=…');
+        if (!admin.allowsPage(req, url)) return send(res, 401, tokenPromptPage(), 'text/html; charset=utf-8');
         send(res, 200, adminPage({ home: BRIDGE_HOME, token: admin.required ? String(adminToken) : '' }), 'text/html; charset=utf-8');
         return;
       }
@@ -277,8 +337,11 @@ export async function startHttpServer({
         if (!admin.allows(req)) return json(res, 401, { ok: false, error: '需要管理令牌' });
         let range = url.searchParams.get('range') || 'today';
         if (!RANGES[range]) range = 'today';
-        const stats = buildStats(loadPool(), range);
-        return json(res, 200, { ok: true, ...stats });
+        const pool = loadPool();
+        const stats = buildStats(pool, range);
+        // 积分历史与 token 历史共用 range 窗口，但保持独立口径；前端无需自行累计。
+        const creditUsage = buildCreditUsageReport(pool.series?.creditHistory, range, stats.generatedAt);
+        return json(res, 200, { ok: true, ...stats, creditUsage });
       }
 
       if (p.startsWith('/api/pool')) {
@@ -307,6 +370,35 @@ export async function startHttpServer({
           concurrency: Number(body.concurrency) || undefined,
         });
         return json(res, 200, { ok: true, ...result }), true;
+      }
+
+      if (p === '/api/login/sms/start' || p === '/api/login/sms/send' || p === '/api/login/sms/verify') {
+        if (!admin.allows(req)) return json(res, 401, { ok: false, error: '需要管理令牌' });
+        if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'method not allowed' });
+        try {
+          const body = await readBody(req, 16 * 1024);
+          if (p === '/api/login/sms/start') {
+            const { sessionState } = await startSmsLogin();
+            return json(res, 200, { ok: true, sessionState });
+          }
+          const sessionState = String(body.sessionState || '').trim();
+          const phone = String(body.phone || '').trim();
+          if (!sessionState) return json(res, 400, { ok: false, error: '缺少 sessionState' });
+          if (!phone) return json(res, 400, { ok: false, error: '缺少手机号' });
+          if (p === '/api/login/sms/send') {
+            const sent = await sendSmsCode(sessionState, phone);
+            return json(res, 200, { ok: true, ...sent });
+          }
+          const code = String(body.code || '').trim();
+          if (!code) return json(res, 400, { ok: false, error: '缺少验证码' });
+          const account = String(body.account || '').trim() || undefined;
+          const result = await verifySmsLogin({ account, sessionState, phone, code });
+          if (result.ok) refreshCredits({ force: true }).catch(() => {});
+          return json(res, 200, result);
+        } catch (err) {
+          const status = Number(err && err.status);
+          return json(res, status >= 400 && status < 600 ? status : 400, { ok: false, error: String((err && err.message) || err) });
+        }
       }
 
       if (p === '/login') {
@@ -523,7 +615,7 @@ async function handlePoolApi(req, res, url, p) {
         return json(res, 200, { ok: true }), true;
       }
       if (body.action === 'test') {
-        const result = await probeAccount(name);
+        const result = await probeDirectAccount(name);
         return json(res, 200, {
           ok: true,
           result,

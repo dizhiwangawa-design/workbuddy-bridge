@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const loaderModule = await import('../../src/admin/public/scripts/credits-loader.js');
+const loaderModule = await import('../../src/admin/public/scripts/credits-loader.ts');
 const { createCreditsLoader, CREDITS_REFRESH_MS } = loaderModule;
 
 function deferred() {
@@ -78,11 +78,73 @@ test('30 秒定时器本身也强制刷新，不被服务端 TTL 合并成 60 �
   loader.stop();
 });
 
+test('start 前刷新只排队，start 后立即发送并在完成后通知', async () => {
+  const paths = [];
+  const updates = [];
+  const loader = createCreditsLoader({
+    request(path) { paths.push(path); return Promise.resolve(snapshot(4)); },
+    onUpdate(value) { updates.push(value); },
+    setInterval() { return 1; },
+    clearInterval() {},
+  });
+  const early = loader.refresh();
+  await Promise.resolve();
+  assert.deepEqual(paths, [], 'start 前不能发请求');
+  loader.start();
+  assert.equal(loader.started, true);
+  const result = await early;
+  assert.equal(result.total, 4);
+  assert.deepEqual(paths, ['/api/credits']);
+  assert.equal(updates[updates.length - 1].total, 4);
+  loader.stop();
+});
+
+test('强制刷新冲突时旧的普通请求不能冒充新观测', async () => {
+  const timers = fakeTimers();
+  const first = deferred();
+  const second = deferred();
+  const paths = [];
+  const loader = createCreditsLoader({
+    request(path) { paths.push(path); return paths.length === 1 ? first.promise : second.promise; },
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  });
+  loader.start();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const manual = loader.refresh();
+  first.resolve(snapshot(1));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(paths, ['/api/credits', '/api/credits?refresh=1']);
+  second.resolve(snapshot(2));
+  await manual;
+  assert.equal(loader.snapshot.total, 2);
+  loader.stop();
+});
+
+test('首次加载完成后，下一次 30 秒定时器必须刷新并带上 refresh=1', async () => {
+  const timers = fakeTimers();
+  const paths = [];
+  const loader = createCreditsLoader({
+    request(path) { paths.push(path); return Promise.resolve(snapshot(paths.length)); },
+    setInterval: timers.setInterval,
+    clearInterval: timers.clearInterval,
+  });
+  loader.start();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(paths, ['/api/credits']);
+  timers.timers[0].fn();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(paths, ['/api/credits', '/api/credits?refresh=1']);
+  assert.equal(loader.snapshot.total, 2);
+  loader.stop();
+});
+
 test('暂停时定时器不发请求；手动 refresh 强制带 refresh=1，并在当前请求后排队一次', async () => {
   const timers = fakeTimers();
   const first = deferred();
   const second = deferred();
   const paths = [];
+  const updates = [];
   let paused = false;
   let call = 0;
   const loader = createCreditsLoader({
@@ -91,6 +153,7 @@ test('暂停时定时器不发请求；手动 refresh 强制带 refresh=1，并�
       call += 1;
       return call === 1 ? first.promise : second.promise;
     },
+    onUpdate(value) { updates.push(value); },
     isPaused() { return paused; },
     setInterval: timers.setInterval,
     clearInterval: timers.clearInterval,
@@ -112,6 +175,7 @@ test('暂停时定时器不发请求；手动 refresh 强制带 refresh=1，并�
   await Promise.all([manual, secondManual]);
   assert.equal(loader.snapshot.total, 2);
   assert.deepEqual(paths.slice(0,2), ['/api/credits','/api/credits?refresh=1']);
+  assert.equal(updates[updates.length - 1].total, 2, '排队刷新完成后必须通知最终快照');
   loader.stop();
 });
 

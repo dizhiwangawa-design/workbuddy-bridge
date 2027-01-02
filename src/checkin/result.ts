@@ -125,12 +125,23 @@ export function classifyClaim(raw: CheckinRawResponse): ClaimClassification {
   if (isAuthFailure(raw)) {
     return { ok: false, outcome: 'auth_required', code: 401, message: businessMessage(raw) };
   }
-  if (raw.status !== 200) {
-    return { ok: false, outcome: 'failed', code: raw.status, message: businessMessage(raw) };
-  }
   const code = businessCode(raw);
   const message = businessMessage(raw);
   const data = raw.body?.data;
+
+  // 线上实测：当日已签到时 daily-checkin 返回的是 HTTP 400 + code 10001
+  // 「今天已签到，请明天再来」，而不是文档里写的 1001。这个分支必须在
+  // 「HTTP 非 200 → failed」之前判，否则已签到的号会被当成失败（看板标红），
+  // 而它其实是一个正常终态。10001 的归类也只认这一处业务含义。
+  if (code === 1001 || code === 10001) {
+    return { ok: true, outcome: 'already_claimed', code, message };
+  }
+  if (raw.status !== 200) {
+    // 实测：短时间连打领取接口会被限流成 HTTP 429（无 JSON body）。
+    // 这是「稍后再试」而不是业务失败，给一句能照做的文案，别让用户去猜 429。
+    const fallback = raw.status === 429 ? '请求过于频繁，请稍后重试' : undefined;
+    return { ok: false, outcome: 'failed', code: raw.status, message: message || fallback };
+  }
   if (code === 0 && hasCredit(data)) {
     return {
       ok: true,
@@ -140,10 +151,6 @@ export function classifyClaim(raw: CheckinRawResponse): ClaimClassification {
       code: 0,
       message,
     };
-  }
-  if (code === 1001) {
-    // 今日已领不是失败：同日重复点按应当得到「已经领过了」而不是红色错误
-    return { ok: true, outcome: 'already_claimed', code, message };
   }
   if (code === 1002) return { ok: false, outcome: 'not_eligible', code, message };
   if (code === 1003) return { ok: false, outcome: 'event_ended', code, message };

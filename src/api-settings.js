@@ -161,9 +161,9 @@ export function updateApiSettings(patch = {}) {
     next.upstreamBaseUrl = value.replace(/\/+$/, '');
   }
 
-  // 积分与签到共用 www.workbuddy.cn 的 billing 主机，但允许独立覆盖；
-  // 与 checkinBaseUrl 同样携带 accessToken，必须走同一套主机校验。
-  for (const field of ['checkinBaseUrl', 'creditsBaseUrl']) {
+  // 积分、签到与官方网页登录（手机号验证码）共用 www.workbuddy.cn 的主机，
+  // 但允许独立覆盖；这些地址都会携带 accessToken/验证码会话，必须走同一套主机校验。
+  for (const field of ['checkinBaseUrl', 'creditsBaseUrl', 'loginBaseUrl']) {
     if (!Object.hasOwn(patch, field)) continue;
     const value = String(patch[field] || '').trim();
     let url;
@@ -183,6 +183,17 @@ export function updateApiSettings(patch = {}) {
     const value = String(patch.defaultModel || '').trim();
     if (!value) throw new Error('defaultModel must not be empty');
     next.defaultModel = value.slice(0, 200);
+  }
+
+  // 安全分类器模型允许留空：空串代表跟随客户端请求模型，不强行改写。
+  if (Object.hasOwn(patch, 'classifierModel')) {
+    const value = String(patch.classifierModel || '').trim();
+    next.classifierModel = value.slice(0, 200);
+  }
+
+  if (Object.hasOwn(patch, 'classifierFallbackModel')) {
+    const value = String(patch.classifierFallbackModel || '').trim();
+    next.classifierFallbackModel = value.slice(0, 200);
   }
 
   if (Object.hasOwn(patch, 'timeoutMs')) {

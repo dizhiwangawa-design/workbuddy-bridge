@@ -182,6 +182,153 @@ test('Anthropic thinking 预算映射为具名档位', () => {
   assert.equal(absent.thinkingEnabled, false);
 });
 
+test('Anthropic adaptive thinking 与 output_config.effort 归一且默认不输出 thinking 块', () => {
+  const base = {
+    model: 'kimi-k3.2-flash',
+    max_tokens: 32000,
+    messages: [{ role: 'user', content: 'hi' }],
+  };
+  // Claude Code 2.1.x 的 1M 上下文默认请求形态。
+  const ccDefault = normalizeAnthropicRequest({
+    ...base,
+    thinking: { type: 'adaptive', display: 'omitted' },
+    output_config: { effort: 'high' },
+  });
+  assert.equal(ccDefault.requestedEffort, 'high');
+  assert.equal(ccDefault.thinkingEnabled, false);
+
+  const explicitEffort = normalizeAnthropicRequest({
+    ...base,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'max' },
+  });
+  assert.equal(explicitEffort.requestedEffort, 'max');
+  assert.equal(explicitEffort.thinkingEnabled, true);
+
+  // 客户端发未来实验档位时不能 400，退回 adaptive 默认档位。
+  const unknownEffort = normalizeAnthropicRequest({
+    ...base,
+    thinking: { type: 'adaptive', display: 'omitted' },
+    output_config: { effort: 'ultra-experimental' },
+  });
+  assert.equal(unknownEffort.requestedEffort, 'high');
+});
+
+test('安全分类器请求固定 low 推理，classifierModel 非空时改写出站模型而普通请求不受影响', () => {
+  const marker = 'You are a security monitor for autonomous AI coding agents.';
+  const classifierSystem = [{ type: 'text', text: marker + '\n\n## Context' }];
+  const base = {
+    model: 'kimi-k3.2-flash',
+    max_tokens: 64,
+    thinking: { type: 'adaptive' },
+    output_config: { effort: 'max' },
+    system: classifierSystem,
+    messages: [{ role: 'user', content: 'classify rm -rf /' }],
+  };
+  const followMain = anthropicToOpenAI(base, { classifierModel: '', continuationNudge: false });
+  assert.equal(followMain.body.model, 'kimi-k3.2-flash');
+  assert.equal(followMain.normalized.requestedEffort, 'none');
+  const override = anthropicToOpenAI(base, { classifierModel: '  deepseek-v4.1-flash ', continuationNudge: false });
+  assert.equal(override.body.model, 'deepseek-v4.1-flash');
+  assert.equal(override.normalized.model, 'deepseek-v4.1-flash');
+  assert.equal(override.normalized.requestedEffort, 'none');
+  const normal = anthropicToOpenAI(
+    { ...base, system: 'You are Claude Code. Discuss security monitor policies with the user.' },
+    { classifierModel: 'deepseek-v4.1-flash', continuationNudge: false },
+  );
+  assert.equal(normal.body.model, 'kimi-k3.2-flash');
+  assert.equal(normal.normalized.requestedEffort, 'max');
+});
+test('Anthropic 支持消息内 system 角色（Claude Code mid-conversation-system beta）', () => {
+  const normalized = normalizeAnthropicRequest({
+    model: 'kimi-k3.2-flash',
+    max_tokens: 64,
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'system', content: 'env info' },
+      { role: 'system', content: [{ type: 'text', text: 'extra context' }] },
+      { role: 'user', content: 'go' },
+    ],
+  });
+  assert.deepEqual(normalized.messages, [
+    { role: 'user', content: 'hi' },
+    { role: 'system', content: 'env info' },
+    { role: 'system', content: 'extra context' },
+    { role: 'user', content: 'go' },
+  ]);
+});
+
+test('Anthropic 工具调用与结果之间插入的 system 提醒不打断配对也不丢失', () => {
+  const normalized = normalizeAnthropicRequest({
+    model: 'kimi-k3.2-flash',
+    max_tokens: 64,
+    tools: [{ name: 'Bash', input_schema: { type: 'object', properties: { command: { type: 'string' } } } }],
+    messages: [
+      { role: 'user', content: 'run echo' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'echo hi' } }] },
+      { role: 'system', content: '<system-reminder>note</system-reminder>' },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'hi' }] },
+    ],
+  }, { continuationNudge: false });
+  assert.deepEqual(normalized.messages.map((m) => m.role), ['user', 'assistant', 'tool', 'system']);
+  assert.equal(normalized.messages[2].tool_call_id, 'toolu_1');
+  assert.equal(normalized.messages[3].content, '<system-reminder>note</system-reminder>');
+});
+
+test('Anthropic tool_result 中的图片作为随后的 user image_url 转发给模型而不报 400', () => {
+  const normalized = normalizeAnthropicRequest({
+    model: 'kimi-k3.2-flash',
+    max_tokens: 128,
+    messages: [
+      { role: 'user', content: '截图看看' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_img', name: 'Screenshot', input: {} }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'toolu_img',
+          content: [
+            { type: 'text', text: 'page rendered' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAA' } },
+            { type: 'tool_reference', tool_name: 'mcp__playwright__screenshot' },
+          ],
+        }],
+      },
+    ],
+  }, { continuationNudge: false });
+  const roles = normalized.messages.map((m) => m.role);
+  assert.deepEqual(roles, ['user', 'assistant', 'tool', 'user']);
+  assert.match(normalized.messages[2].content, /^page rendered\n\[tool_reference\] mcp__playwright__screenshot/);
+  assert.match(normalized.messages[2].content, /toolu_img/);
+  const imgUser = normalized.messages[3];
+  assert.ok(Array.isArray(imgUser.content));
+  assert.ok(imgUser.content.some((part) => part.type === 'text' && part.text.length > 0));
+  const imgPart = imgUser.content.find((part) => part.type === 'image_url');
+  assert.ok(imgPart, '图片必须以 image_url 发给支持视觉的模型');
+  assert.equal(imgPart.image_url.url, 'data:image/png;base64,iVBORw0KGgoAAAA');
+});
+
+test('Anthropic 纯图片 tool_result 也生成非空 tool 文本以兼容上游', () => {
+  const normalized = normalizeAnthropicRequest({
+    model: 'kimi-k3.2-flash',
+    max_tokens: 128,
+    messages: [
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_only_img', name: 'Screenshot', input: {} }] },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'toolu_only_img',
+          content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAA' } }],
+        }],
+      },
+    ],
+  }, { continuationNudge: false });
+  assert.equal(normalized.messages[1].role, 'tool');
+  assert.ok(normalized.messages[1].content.length > 0);
+  assert.equal(normalized.messages[2].role, 'user');
+});
+
 test('Anthropic thinking 的畸形请求返回 400', () => {
   const base = {
     model: 'deepseek-v4.1-flash',
@@ -202,7 +349,7 @@ test('Anthropic thinking 的畸形请求返回 400', () => {
   }
 });
 
-test('Anthropic 历史回放忽略 thinking 块', () => {
+test('Anthropic 历史回放把 thinking 归一化到 reasoning_content 而不是正文', () => {
   const normalized = normalizeAnthropicRequest({
     model: 'deepseek-v4.1-flash',
     max_tokens: 64,
@@ -210,7 +357,7 @@ test('Anthropic 历史回放忽略 thinking 块', () => {
       {
         role: 'assistant',
         content: [
-          { type: 'thinking', thinking: 'private', signature: '' },
+          { type: 'thinking', thinking: 'private', signature: 'sig_do_not_echo' },
           { type: 'redacted_thinking', data: 'private' },
           { type: 'text', text: 'answer' },
         ],
@@ -218,15 +365,18 @@ test('Anthropic 历史回放忽略 thinking 块', () => {
       { role: 'user', content: 'next' },
     ],
   });
-  // 折成可见文本会让模型把「自己的思考」当成「上一轮说过的话」，进而在正文里
-  // 沿用这个格式（曾把 <prior_reasoning> 泄漏成用户可见输出），所以仍然丢弃。
+  // 历史思考走独立的 reasoning_content 字段：放在正文里会让模型把「自己的思考」当成
+  // 「上一轮说过的话」并沿用格式（曾把 <prior_reasoning> 泄漏成用户可见输出）。
+  // 签名只是传输元数据，不能当正文回放。
   assert.deepEqual(normalized.messages[0], {
     role: 'assistant',
     content: 'answer',
+    reasoning_content: 'private',
   });
+  assert.equal(JSON.stringify(normalized.messages[0].content).includes('sig_do_not_echo'), false);
 });
 
-test('Anthropic 对不支持的缓存与请求字段返回明确 400', () => {
+test('Anthropic 对不支持的业务字段返回 400，cache_control 作为纯缓存提示剥离', () => {
   const base = {
     model: 'deepseek-v4.1-flash',
     max_tokens: 64,
@@ -235,28 +385,31 @@ test('Anthropic 对不支持的缓存与请求字段返回明确 400', () => {
   for (const body of [
     { ...base, mcp_servers: [] },
     { ...base, container: 'container_1' },
-    { ...base, cache_control: { type: 'ephemeral' } },
     { ...base, top_k: 5 },
     { ...base, max_tokens: undefined },
     { ...base, max_tokens: 0 },
-    {
-      ...base,
-      system: [{ type: 'text', text: 'system', cache_control: { type: 'ephemeral' } }],
-    },
-    {
-      ...base,
-      tools: [{
-        name: 'read',
-        input_schema: { type: 'object' },
-        cache_control: { type: 'ephemeral' },
-      }],
-    },
   ]) {
     assert.throws(
       () => normalizeAnthropicRequest(body),
       (error) => error.status === 400 && error.type === 'invalid_request_error',
     );
   }
+  // cache_control 只声明 KV 缓存断点，不改变模型输入文本或语义（上游自己管缓存）；
+  // Claude Code 安全分类器硬编码在 system 上发 cache_control，拒绝会令 auto 模式完全不可用。
+  const cached = normalizeAnthropicRequest({
+    model: 'deepseek-v4.1-flash',
+    max_tokens: 64,
+    cache_control: { type: 'ephemeral' },
+    system: [{ type: 'text', text: 'system rule', cache_control: { type: 'ephemeral' } }],
+    tools: [{ name: 'read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral' } }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral' } }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'world', cache_control: { type: 'ephemeral' } }] },
+    ],
+  });
+  assert.ok(cached.messages.some((m) => m.role === 'system' && m.content === 'system rule'));
+  assert.ok(JSON.stringify(cached.messages).includes('hello'));
+  assert.ok(!JSON.stringify(cached).includes('ephemeral'), '出站请求不得残留 cache_control');
   const countOnly = normalizeAnthropicRequest({
     model: 'deepseek-v4.1-flash',
     messages: [{ role: 'user', content: 'count me' }],

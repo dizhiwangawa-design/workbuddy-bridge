@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * 零依赖测试：不联网、不真调用模型。
- * 用一个假的 codebuddy 脚本把登录 TUI 完整演一遍。
+ * 用一个假的 codebuddy 脚本验证任务/号池路径；登录流程的假上游测试在
+ * test/api/login.test.mjs。
  *
  * 约定：测试数据里的模型名统一用 deepseek-v4.1-flash。
  * 真实验证也走 deepseek，旗舰模型只用于手动抽查。
@@ -58,32 +59,7 @@ function assertEqual(a, b, msg) {
 
 console.log(C.bold('\nworkbuddy-bridge 测试\n'));
 
-console.log(C.dim('[1/7] 输出解析'));
-const { extractUrls, stripAnsi } = await import('../src/ansi.js');
-
-await test('OSC8 超链接优先取完整 URL', () => {
-  const raw = '\x1b]8;;https://copilot.tencent.com/a?code=1\x1b\\\x1b[2mhttps://copilot.tencent.com/...\x1b[0m';
-  assertEqual(extractUrls(raw)[0], 'https://copilot.tencent.com/a?code=1');
-});
-
-await test('折行的 URL 能拼回完整', () => {
-  const raw = 'sign in:\nhttps://copilot.tencent.com/auth/cli?code=abc&sta\nte=xyz789\n\nWaiting for auth...';
-  assertEqual(extractUrls(raw)[0], 'https://copilot.tencent.com/auth/cli?code=abc&state=xyz789');
-});
-
-await test('粘在 URL 尾巴上的 UI 文案被清掉', () => {
-  const raw = 'https://copilot.tencent.com/a?code=1Waiting for auth';
-  assertEqual(extractUrls(raw)[0], 'https://copilot.tencent.com/a?code=1');
-});
-
-await test('重复渲染的同一链接只留一个', () => {
-  const raw = 'https://a.com/x?c=1\nhttps://a.com/x?c=1';
-  assertEqual(extractUrls(raw).length, 1);
-});
-
-await test('stripAnsi 去掉颜色控制符', () => {
-  assertEqual(stripAnsi('\x1b[31mred\x1b[0m'), 'red');
-});
+console.log(C.dim('[1/6] 基础'));
 
 await test('package-lock 元数据与 package.json 一致', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -105,7 +81,7 @@ await test('CLI 支持 --version', async () => {
   assertEqual(result.output, pkg.version, '版本输出');
 });
 
-console.log(C.dim('\n[2/7] 二维码'));
+console.log(C.dim('\n[2/6] 二维码'));
 const { terminalQr, pngDataUrl } = await import('../src/qr.js');
 
 await test('终端二维码包含半块字符', async () => {
@@ -120,7 +96,7 @@ await test('PNG data URL 可解析', async () => {
   assert(url.length > 500);
 });
 
-console.log(C.dim('\n[3/7] 账号管理'));
+console.log(C.dim('\n[3/6] 账号管理'));
 const accounts = await import('../src/accounts.js');
 const runner = await import('../src/runner.js');
 
@@ -165,90 +141,7 @@ await test('删除账号会清理目录', () => {
   assert(!fs.existsSync(dir), '目录未删除');
 });
 
-console.log(C.dim('\n[4/7] 扫码登录（假 CLI）'));
-const { startLogin } = await import('../src/login.js');
-
-let session = null;
-
-await test('能从 TUI 输出里拿到授权链接', async () => {
-  session = await startLogin({ account: 'alice', site: 'cn', timeoutMs: 30000 });
-  const url = await waitFor(() => session.url, 12000);
-  assert(url, `没拿到 URL，状态=${session.status}`);
-  assert(url.includes('copilot.tencent.com'), 'URL 不对：' + url);
-  assertEqual(session.status, 'waiting_scan');
-});
-
-await test('能先接受登录工作区信任提示再拿到授权链接', async () => {
-  process.env.WB_FAKE_TRUST_PROMPT = '1';
-  try {
-    const trusted = await startLogin({ account: 'trust-check', site: 'cn', timeoutMs: 30000 });
-    const url = await waitFor(() => trusted.url, 12000);
-    assert(url, `信任提示后没拿到 URL，状态=${trusted.status}`);
-    assertEqual(trusted.sentTrust, true);
-    trusted.cancel();
-  } finally {
-    delete process.env.WB_FAKE_TRUST_PROMPT;
-  }
-});
-
-await test('新版 CLI 在主界面等待登录时，提交提示后能拿到授权链接', async () => {
-  process.env.WB_FAKE_MAIN_THEN_LOGIN = '1';
-  process.env.WB_FAKE_SPLIT_ENTER = '1';
-  try {
-    const mainScreen = await startLogin({ account: 'main-screen', site: 'cn', timeoutMs: 30000 });
-    const url = await waitFor(() => mainScreen.url, 12000);
-    assert(url, `主界面没有进入扫码流程，状态=${mainScreen.status}`);
-    assertEqual(mainScreen.status, 'waiting_scan');
-    mainScreen.cancel();
-  } finally {
-    delete process.env.WB_FAKE_MAIN_THEN_LOGIN;
-    delete process.env.WB_FAKE_SPLIT_ENTER;
-  }
-});
-
-await test('授权链接只写入 CodeBuddy 日志时仍能进入扫码流程', async () => {
-  process.env.WB_FAKE_MAIN_THEN_LOGIN = '1';
-  process.env.WB_FAKE_LOGIN_URL_LOG = '1';
-  try {
-    const logOnly = await startLogin({ account: 'log-only', site: 'cn', timeoutMs: 30000 });
-    const url = await waitFor(() => logOnly.url, 12000);
-    assert(url, `没有从账号日志中拿到授权链接，状态=${logOnly.status}`);
-    assertEqual(logOnly.status, 'waiting_scan');
-    logOnly.cancel();
-  } finally {
-    delete process.env.WB_FAKE_MAIN_THEN_LOGIN;
-    delete process.env.WB_FAKE_LOGIN_URL_LOG;
-  }
-});
-
-await test('首次登录会预置桥接工作区信任，避免 TUI 等待隐藏确认', async () => {
-  const acc = accounts.ensureAccount('preseed-trust');
-  const login = await startLogin({ account: acc.name, site: 'cn', timeoutMs: 30000 });
-  const settingsPath = path.join(acc.profileDir, 'settings.json');
-  const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  const loginWorkspace = path.join(process.env.WB_BRIDGE_HOME, 'login-workspace');
-  assert(
-    settings.trustedDirectories?.includes(loginWorkspace),
-    `settings.json 未信任 ${loginWorkspace}`,
-  );
-  login.cancel();
-});
-
-await test('二维码落盘', async () => {
-  assert(session.qrPath && fs.existsSync(session.qrPath), '二维码文件不存在');
-});
-
-await test('confirm=true 可手动标记登录成功', () => {
-  const snap = session.confirmManually();
-  assertEqual(snap.status, 'authorized');
-});
-
-await test('登录成功后账号记录了时间', () => {
-  const acc = accounts.getAccount('alice');
-  assert(acc.lastLoginAt, '没有 lastLoginAt');
-});
-
-console.log(C.dim('\n[5/7] MCP 协议与安装'));
+console.log(C.dim('\n[4/6] MCP 协议与安装'));
 
 await test('MCP 握手 + tools/list', async () => {
   const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
@@ -408,7 +301,7 @@ await test('管理令牌会注入页面并用于后续 API 请求', async () => 
 
 await test('管理页总积分 KPI 用官方积分状态替代 API 等价', async () => {
   const src = fs.readFileSync(
-    path.join(__dirname, '..', 'src', 'admin', 'public', 'scripts', 'statistics.js'),
+    path.join(__dirname, '..', 'src', 'admin', 'public', 'scripts', 'statistics.ts'),
     'utf8',
   );
   assert(!src.includes('API 等价'), '旧费用 KPI 不应保留');
@@ -428,7 +321,7 @@ await test('管理页只有手动刷新按钮强制拉积分，5 秒轮询不穿
 });
 
 await test('管理页积分轮询器固定 30 秒并强制刷新', async () => {
-  const { createCreditsLoader, CREDITS_REFRESH_MS } = await import('../src/admin/public/scripts/credits-loader.js');
+  const { createCreditsLoader, CREDITS_REFRESH_MS } = await import('../src/admin/public/scripts/credits-loader.ts');
   assertEqual(CREDITS_REFRESH_MS, 30000);
   const timers=[];
   const paths=[];
@@ -450,7 +343,7 @@ await test('管理页积分轮询器固定 30 秒并强制刷新', async () => {
 
 await test('管理页账号卡片能渲染模型标签', async () => {
   // 卡片渲染已拆成纯函数模块（不依赖 DOM），Node 里可以直接 import。
-  const { card } = await import('../src/admin/public/scripts/accounts-render.js');
+  const { card } = await import('../src/admin/public/scripts/accounts-render.ts');
   const rendered = card({
     name: 'alice',
     model: 'deepseek-v4.1-flash',
@@ -484,7 +377,7 @@ await test('管理页弹窗主按钮保留品牌色背景与白色文字', async
 });
 
 await test('管理页为客户端 Key 生成不重名的默认名称', async () => {
-  const { defaultKeyName } = await import('../src/admin/public/scripts/endpoints.js');
+  const { defaultKeyName } = await import('../src/admin/public/scripts/endpoints.ts');
   assertEqual(defaultKeyName([], 'dashboard'), 'dashboard');
   assertEqual(
     defaultKeyName([{ name: 'dashboard' }, { name: 'dashboard-2' }], 'dashboard'),
@@ -493,7 +386,7 @@ await test('管理页为客户端 Key 生成不重名的默认名称', async () 
 });
 
 await test('管理页 Key 用量按 Anthropic、Chat、Responses 分开显示', async () => {
-  const { keyUsageHtml } = await import('../src/admin/public/scripts/endpoints.js');
+  const { keyUsageHtml } = await import('../src/admin/public/scripts/endpoints.ts');
   const rendered = keyUsageHtml({
     anthropic: { req: 2, tokens: 120 },
     openai_chat: { req: 1, tokens: 30 },
@@ -511,7 +404,7 @@ await test('管理页 Key 用量按 Anthropic、Chat、Responses 分开显示', 
 
 await test('管理页 OpenAI 卡片明确展示 Base URL、接口与模型目录地址', async () => {
   // 地址渲染已拆成纯函数模块（不依赖 DOM），Node 里可以直接 import。
-  const { openAiEndpointRows } = await import('../src/admin/public/scripts/endpoints.js');
+  const { openAiEndpointRows } = await import('../src/admin/public/scripts/endpoints.ts');
   const rendered = openAiEndpointRows('http://127.0.0.1:7666', {
     openai_chat: { req: 4, tokens: 400 },
     openai_responses: { req: 3, tokens: 300 },
@@ -529,7 +422,7 @@ await test('管理页 OpenAI 卡片明确展示 Base URL、接口与模型目录
 });
 
 // ---------------------------------------------------------------- 号池
-console.log(C.dim('\n[6/7] 号池调度'));
+console.log(C.dim('\n[5/6] 号池调度'));
 
 const { POOL_FILE } = await import('../src/paths.js');
 const poolMod = await import('../src/pool.js');
@@ -877,7 +770,7 @@ await test('冷却丢失会立刻再撞限流，所以它必须同步落盘', ()
 });
 
 // ------------------------------------------------------------------
-console.log(C.dim('\n[7/7] 统计与看板'));
+console.log(C.dim('\n[6/6] 统计与看板'));
 const statsMod = await import('../src/stats.js');
 
 await test('同小时的多次采样合并进一个桶', () => {
@@ -1071,27 +964,6 @@ await test('热力图覆盖整年，空格补齐', () => {
   assertEqual(h.activeDays, 1);
 });
 
-// ------------------------------------------------------------------
-function waitFor(fn, timeoutMs) {
-  return new Promise((resolve) => {
-    const t0 = Date.now();
-    const tick = () => {
-      const v = fn();
-      if (v) return resolve(v);
-      if (Date.now() - t0 > timeoutMs) return resolve(null);
-      setTimeout(tick, 100);
-    };
-    tick();
-  });
-}
-
-// 收尾
-try {
-  session?.cancel();
-  session?.cleanup?.();
-} catch {
-  /* ignore */
-}
 setTimeout(() => {
   fs.rmSync(TMP, { recursive: true, force: true });
   console.log(`\n${C.bold('结果：')} ${C.green(pass + ' 通过')}${fail ? '，' + C.red(fail + ' 失败') : ''}\n`);
@@ -1138,4 +1010,3 @@ await test('没有首增量样本时首字与解码速度保持 null，不污染
   assertEqual(sum.decodeThroughput, null, '无样本时解码速度应为 null');
   assertEqual(Math.round(sum.throughput) > 0, true, '端到端吞吐仍然有值');
 });
-

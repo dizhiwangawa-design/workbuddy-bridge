@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { loadConfig } from './paths.js';
+import { normalizeReasoningMessages } from './protocols/reasoning-history.ts';
 
 const DEFAULT_BASE_URL = 'https://copilot.tencent.com';
 const DEFAULT_TIMEOUT_MS = 900_000;
@@ -14,7 +15,19 @@ const SIGNATURES = [
     'Codex CLI is an open source project led by OpenAI.',
     'Codex CLI is an open source coding interface.',
   ],
+  [
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    'You are an AI coding agent.',
+  ],
+  [
+    "You are Claude Code, Anthropic's official CLI for Claude.",
+    'You are an AI coding agent.',
+  ],
 ];
+
+// Claude Code 把计费通道标识注入 system 首行（x-anthropic-billing-header），
+// 上游渠道风控见到该标记会直接报 11128（非官方客户端拦截）；只从 system 通道提示里剥掉。
+const CLAUDE_BILLING_HEADER = /^x-anthropic-billing-header:[^\r\n]*(?:\r?\n|$)/gm;
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -23,6 +36,7 @@ function escapeRegExp(value) {
 function scrubValue(value) {
   if (typeof value === 'string') {
     const before = value;
+    value = value.replace(CLAUDE_BILLING_HEADER, '');
     for (const [from, to] of SIGNATURES) {
       value = value.replace(new RegExp(escapeRegExp(from), 'gi'), to);
     }
@@ -56,6 +70,7 @@ export function sanitizeChatBody(input) {
   const body = structuredClone(input);
   let developerRoles = 0;
   let scrubbedStrings = 0;
+  let normalizedReasoning = 0;
 
   for (const message of body?.messages || []) {
     if (message?.role === 'developer') {
@@ -69,7 +84,18 @@ export function sanitizeChatBody(input) {
     }
   }
 
-  return { body, developerRoles, scrubbedStrings };
+  // 纯计费头被剥掉后会留下空 system 消息；上游不接受 content 为空的 system 角色。
+  const messages = (body?.messages || []).filter(
+    (message) => !(message?.role === 'system'
+      && typeof message.content === 'string'
+      && message.content.trim() === ''),
+  );
+  body.messages = messages;
+  // 历史思考归一化放在三条协议都汇入的出站点：客户端可能通过任意协议送来别名/
+  // content part/重复副本，这里统一折叠成单份 reasoning_content，避免各适配器口径漂移。
+  normalizedReasoning = normalizeReasoningMessages(messages);
+
+  return { body, developerRoles, scrubbedStrings, normalizedReasoning };
 }
 
 async function request(fetchImpl, url, init, {

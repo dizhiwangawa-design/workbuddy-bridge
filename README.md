@@ -5,7 +5,7 @@
 >
 > Claude Code / DeepSeek Harness / Codex / Cursor / OpenCode / Windsurf / Gemini CLI / Cline 通用。
 >
-> 扫码登录一次，MCP 任务与 API 请求共享同一套账号池和客户端 Key；API 直连
+> 登录一次，MCP 任务与 API 请求共享同一套账号池和客户端 Key；API 直连
 > WorkBuddy 上游，不启动 CLI。运行时要求 Node.js `>=22.18`（Responses 持久化使用内置
 > SQLite）。
 
@@ -27,9 +27,9 @@ Windsurf、Cursor 这些客户端各有各的 MCP 生态，官方没有提供「
    `/v1/models`；支持流式文本、function 工具、思考提示和 Responses 工具协议，
    直接请求 WorkBuddy 上游，不启动 CLI。
 
-三个入口共享扫码凭证、多账号隔离、号池调度、并发限制、用量统计和管理界面：
+三个入口共享登录凭证、多账号隔离、号池调度、并发限制、用量统计和管理界面：
 
-- **扫码登录**：不用先手工登录一次，Agent 或管理页里直接出二维码；
+- **网页登录**：不用先手工登录一次，Agent、终端或管理页里直接出二维码 / 官方登录链接，也可用手机号验证码；
 - **多账号隔离**：一个账号一个独立配置目录和 HOME，公司号 / 个人号互不污染；
 - **号池调度**：按权重、用量、并发和冷却选号；401 刷新、429 冷却、失败换号；
 - **协议归一化**：把结构化 `tool_calls` 与文本里的 DSML 调用隔离解析，最终只输出一组合法 `tool_use`。
@@ -44,7 +44,7 @@ Windsurf、Cursor 这些客户端各有各的 MCP 生态，官方没有提供「
         ▼                                                      ▼
   workbuddy-bridge            ← 本项目
         ├── 账号与凭证：~/.workbuddy-bridge/profiles/<name>
-        ├── 扫码登录：PTY 驱动 TUI → 授权链接 → 二维码
+        ├── 网页登录：官方 plugin handoff → 授权链接 / 二维码 / 手机验证码
         ├── 共享号池：鉴权 / 权重 / 并发 / 冷却 / 记账
         ├── 管理页：账号、用量、API 开关、客户端 Key
         ├── MCP 执行：codebuddy -p --output-format stream-json
@@ -57,14 +57,14 @@ Windsurf、Cursor 这些客户端各有各的 MCP 生态，官方没有提供「
                  └───────────────► WorkBuddy 服务 ◄─────┘
 ```
 
-MCP 路径继续使用 CLI，因此登录、文件写入和工具执行语义与 WorkBuddy 本体一致。API 路径使用登录后保存在隔离账号目录中的凭据，直接请求 WorkBuddy 上游；只对已知通道签名做兼容清洗，不复用 reverse-proxy 的 GPL 源码。API 与 MCP 的账号并发、成功率和 token 记账进入同一号池。
+MCP 路径继续使用 CLI，因此文件写入和工具执行语义与 WorkBuddy 本体一致。**登录不再依赖 CLI**：桥接直接调用 WorkBuddy 官方登录接口拿到授权链接（官方页同时支持扫码与手机号验证码），或直接走手机验证码接口，把 token 写进账号隔离目录。API 路径使用这份凭据直接请求 WorkBuddy 上游；只对已知通道签名做兼容清洗，不复用 reverse-proxy 的 GPL 源码。API 与 MCP 的账号并发、成功率和 token 记账进入同一号池。
 
 代码层面是模块化单体：一个进程、一套部署，内部按职责划边界。用户回合（授权、待办、选择点、续跑预算）已经收进 `src/turn/`，由 `controller.ts` 固定“观察 → 判定 → 提交”的顺序；`decision.ts` 是不碰网络与连接的纯函数。模块清单、依赖方向与后续拆分路线见 [docs/architecture.md](docs/architecture.md)。开发时 TypeScript 由 Node 原生剥类型直接运行（≥ 22.18），不需要构建；发布包走 `npm run build` 产出 `dist/`，见[开发](#开发)一节的「发布包的构建与验证」。`npm run typecheck` 做严格类型检查。
 
 ## 快速开始
 
 ```bash
-# 1. 前置：装好 WorkBuddy CLI（只需一次）
+# 1. 前置：装好 WorkBuddy CLI（只需一次；仅用 Anthropic / OpenAI API 可跳过）
 npm i -g @tencent-ai/codebuddy-code
 
 # 2. 装桥接
@@ -73,7 +73,7 @@ cd workbuddy-bridge
 npm install
 npm link          # 之后可以直接用 wb 命令
 
-# 3. 扫码登录（终端里会打出二维码，同时起一个本地登录页）
+# 3. 登录（终端里会打出二维码；打开链接是官方登录页，支持扫码或手机号验证码）
 wb login
 
 # 4. 注册到你已安装的 Agent
@@ -81,6 +81,9 @@ wb install
 
 # 5. 有多个号？再登一次
 wb login --account alice
+
+# 也可以直接在终端用手机号验证码登录（不启动 CLI）
+wb login --phone 13800138000
 
 # 6. 启动管理页、Anthropic API 与可选 OpenAI API
 wb http --port 7666
@@ -272,15 +275,20 @@ if (toolUse) {
 thinking 签名，因此 `signature` 固定为空字符串；严格校验签名的客户端会退化成普通
 文本（pi-ai 的 `allowEmptySignature` 分支），而不是报错。
 
-**历史里的思考块不回传给上游**，这条是刻意的：
+**历史里的思考会归一化后回传，但只走独立的 `reasoning_content` 字段**：
 
-- Anthropic：assistant 消息里的 `thinking` / `redacted_thinking` 块直接丢弃。
-- Responses：客户端回传的 `reasoning` item 丢弃；持久化记录里的 `reasoning.summary`
-  仍然保留（只更换 item id），但那条路径只服务 `GET /v1/responses/:id` 与回放，
-  不进入上游 messages。
-- 为什么不做「折叠成文本再发」：上游只有正文一个通道，把推理写进 assistant 正文等于
-  告诉模型「我上一轮说过这句话」，它会继承同样的格式并在正文里继续写推理 ——
-  曾因此把 `<prior_reasoning>` 标记泄漏成用户可见输出。丢推理的代价远小于泄漏。
+- Chat：assistant 消息上的 `reasoning_content` / `reasoning` / `thinking` 等别名（含
+  `content` 数组里的 thinking part）统一折叠成单份 `reasoning_content`，去空、跨轮去重；
+  OpenAI 适配器不再丢弃历史思考。
+- Anthropic：assistant 的历史 `thinking` 块转成 `reasoning_content`，只取文本；
+  `signature` 与 `redacted_thinking` 的密文不回放。
+- Responses：客户端回传的 `reasoning` item 取 summary 文本，挂到同一轮对应的
+  assistant 消息（优先工具调用块）的 `reasoning_content` 上；持久化记录里的
+  `reasoning.summary` 同样保留。
+- 为什么不再整条丢弃：WorkBuddy 网关接受 assistant 的 `reasoning_content` 作为历史
+  思考上下文，它和可见正文是两个通道；把思考折进 assistant 正文才会让模型把思考当成
+  自己上一轮说过的话并继承格式（曾因此泄漏 `<prior_reasoning>`）。独立字段既保住多轮
+  推理连续性，又避免正文被污染；去重和只留一份是为了防止长会话反复累加旧思维链。
 - `include: ["reasoning.encrypted_content"]` 与 `encrypted_content` **不支持**：上游
   不产生该字段，桥接无法伪造，只能忽略。依赖加密思考回放的客户端会退化成普通文本。
 
@@ -372,7 +380,7 @@ if (call) {
 }
 ```
 
-OpenAI 与 Anthropic 路由共用客户端 Key，也共用现有号池和扫码登录凭据。管理页 OpenAI
+OpenAI 与 Anthropic 路由共用客户端 Key，也共用现有号池和登录凭据。管理页 OpenAI
 开关默认关闭，开启后生效；关闭时会同时关闭 Responses 持久化和续跑提示，这两个子开关
 不能单独越过 OpenAI 主开关。协议边界如下：
 
@@ -476,9 +484,10 @@ Responses 的持久化和可靠性规则：
   服务端协议 Ping 为 15 秒，Pong 宽限 10 秒；超时后先取消上游、释放租约，再关闭传输。
   测试夹具可用短间隔注入这些阈值，生产固定为 15 秒 / 10 秒。
 
-Anthropic 的 prompt caching、`top_k`、`mcp_servers`、container、文档附件、
-图片形式的 `tool_result` 和流式响应中的工具块原位交错暂不支持；相关请求或
-content block 明确返回 `400 invalid_request_error`。
+Anthropic 的 `top_k`、`mcp_servers`、container、文档附件和流式响应中的工具块原位交错暂不支持；相关请求或
+content block 明确返回 `400 invalid_request_error`。`cache_control` 仅作为缓存提示剥离不报错；
+`tool_result` 中的图片会提取到紧随其后的 `user` 消息中以 `image_url` 转发给支持视觉的模型。
+兼容 Claude Code 2.1+ 的 `thinking.type: "adaptive"`、`output_config.effort` 与消息内 `role: "system"`。 对 Claude Code auto 模式的安全审核（分类器）请求，桥接将推理档位固定为 `none` 以关闭思考、降低审核延迟；如需单独指定审核模型，可在管理页 API 设置中填写「安全审核模型」（对应 `classifierModel` 配置，留空则跟随客户端请求模型）。
 
 ## 号池：多账号 + 自动分配负载
 
@@ -560,7 +569,7 @@ WorkBuddy 没有公开的额度查询接口，桥接只使用 CLI 或 API 实际
 
   面板 KPI 显示的是**解码速度**；首字延迟与端到端吞吐作为副行。只有后两者都观测不到时对应字段为
   `null`（而不是 0），避免把「没有样本」画成「速度是 0」
-- **官方积分**：管理页通过官方积分接口显示各账号的可用积分、最近用量、过期与刷新时间；每 30 秒刷新一次。总积分只累加查询成功且可量化的余额：查询失败、未知和不限量都不混入有限积分，失败显示失败/`—` 而不是 `0`。本地 token / 每日预算属于桥接用量口径，不是官方积分，也不做费用换算
+- **官方积分**：管理页通过官方积分接口显示各账号的可用积分、最近用量、过期与刷新时间；每 30 秒刷新一次。总积分只累加查询成功且可量化的余额：查询失败、未知和不限量都不混入有限积分，失败显示失败/`—` 而不是 `0`。积分历史按成功快照的周期已用量差值累计，周期回补记重置、失败和缓存命中不记用量；`/api/stats` 返回区间消耗、刷新完整度和分账号报告。本地 token / 每日预算属于桥接用量口径，不是官方积分，也不做费用换算
 
 明细保留：小时桶 16 天、天桶 400 天、最近请求 160 条。够画一整年热力图，又不会让 `pool.json` 无限膨胀。
 
@@ -580,13 +589,14 @@ wb http --port 7666   # 管理页默认 http://127.0.0.1:7666/admin
 # 或只开管理服务：wb admin（默认 7667）
 ```
 
+页面是五个视图的控制台：总览（KPI 卡片 + Telemetry Series 时序图 + 实时请求流）、账号池、API 网关、实时请求与活跃热力。
 
 **顶部看板**，区间可切今日 / 近 3 日 / 本周 / 本月 / 近 30 日 / 全部：
 
 | 区块 | 内容 |
 |:---|:---|
-| KPI | Token 消耗（输入 / 输出 / 缓存读写拆分）、请求数、解码速度（副行给首字与端到端）、缓存命中率、总积分（标出完整 / 部分 / 失败状态）、成功率环 |
-| 时序图 | Token / 请求数 / 吞吐量三视图，柱状叠折线，悬停看逐点明细；按区间自动切小时或按天聚合 |
+| KPI | Token 消耗（输入 / 输出 / 缓存读写拆分）、请求数、解码速度（副行给首字与端到端）、缓存命中率、总积分（周期用量条 + 完整 / 部分 / 失败状态）、成功率环 |
+| 时序图 | Token / 请求数 / 吞吐量 / 缓存率 / 积分五视图，积分图展示区间消耗、重置与刷新完整度；按区间自动切小时或按天聚合；曲线用单调三次插值（平滑且不过冲基线） |
 | 最近请求 | 实时活动流：时间、模型、账号、token、耗时，失败的标红 |
 | 工作回潮 | GitHub 风格年度热力图，按 token 量分五档；右侧是活跃天数、总请求、总 token、峰值日 |
 
@@ -596,9 +606,9 @@ wb http --port 7666   # 管理页默认 http://127.0.0.1:7666/admin
 
 - **额度**：剩余 token / 预算、今日已用、缓存占比；没设预算时明确显示「未设每日预算」，不会假装是 0
 - **负载**：今日请求数、成功率、今日 token / 预算、缓存命中率、当前并发 / 上限、峰值并发、今日 429、平均耗时
-- **官方积分**：个人 / 企业、可用积分、最近用量（已用 / 总量）、过期时间、最近刷新时间；查询失败、未查询或不限量明确标识，不用 `0` 顶替
+- **官方积分**：个人 / 企业、可用积分、周期用量条、本账号区间消耗/刷新/重置、最近用量（已用 / 总量）、过期时间、最近刷新时间；查询失败、未查询或不限量明确标识，不用 `0` 顶替
 - **状态**：可用 / 冷却中（带倒计时）/ 未登录 / 已停用，左侧色条同步
-- **操作**：扫码登录（弹窗直接出二维码）、测试、设预算、重置冷却、调权重、启停、删除
+- **操作**：登录（弹窗直接出二维码，官方页支持手机号验证码）、测试、设预算、重置冷却、调权重、启停、删除
 
 **API 兼容区**支持：
 
@@ -666,36 +676,27 @@ wb checkin --account alice     # 只签一个号
 **24 次 / 2.34 MB** 降到 **1 次 / 96 KB**；`beginTask` 从 1.04 ms 降到 0.01 ms，`endTask` 从
 1.11 ms 降到 0.02 ms。
 
-## 扫码登录怎么工作的
+## 登录怎么工作的
 
-`codebuddy` 没有 `login` 子命令——登录界面是启动时渲染的 Ink TUI。所以桥接用伪终端把它跑起来，代替人做三件事：
+WorkBuddy 的登录入口是官方登录页（也可以直接用手机号验证码）。桥接直接调用官方登录接口，**不再启动 `codebuddy` CLI，也不使用伪终端**：
 
-1. 在 `Select login method` 里按上下键选站点（默认国内站）、回车；
-2. 从 TUI 输出里把授权链接抠出来；
-3. 盯着它什么时候真正拿到凭证。
+1. `wb login`（或管理页「登录」、MCP `workbuddy_login`）向 `/v2/plugin/auth/state` 申请登录链接，生成二维码，并轮询 `/v2/plugin/auth/token`；
+2. 打开链接（或扫码）后是官方登录页：既可以微信扫码，也可以切换成手机号 + 短信验证码。授权完成后轮询拿到 token，写入账号隔离目录并通知号池；
+3. 也可以不经浏览器直接在终端走短信：`wb login --phone 13800138000`，按提示输入收到的验证码。需要企业绑定确认时会自动完成；遇到图形验证码或 OneID 登录会明确提示改用二维码 / 浏览器登录。
 
-新版 CLI 未登录时可能先显示主界面，提交一条消息后才进入登录流程；授权链接也可能只写进本账号日志。桥接会识别这两种情况，且只读取当前账号新增日志中的链接。链接提取做了四层，因为 Ink 还会把长 URL 折行、因重绘重复输出：
+**为什么不复用旧 TUI：** `codebuddy` 每次启动都会立刻触发一次 `AuthRefresh`；WorkBuddy 的 refresh token 是一次性轮换的。旧登录同时让 CLI/TUI 与桥接持有同一对 token，任何一方刷新后另一方再刷新就会被上游判成重放，整条令牌链以 12153 吊销（旧 `verifyByProbe` 每 6 秒拉起一次 CLI 探测，正是冲突源）。新登录全部走桥接自己的 HTTP 调用，登录期间只有桥接这一个写入方；因此删除了 PTY 抓链接、ANSI 解析与 CLI 探测代码，也不再需要系统 `script` 命令或 `node-pty`。
 
-| 层级 | 手段 | 说明 |
-|:---|:---|:---|
-| 1 | OSC 8 超链接 | 终端里可点击的链接，URL 完整不折行，最可靠 |
-| 2 | 去换行整体匹配 | Ink 折行不插空格，拼起来就是完整 URL |
-| 3 | 逐行 + 尾部清洗 | 兜底，去掉粘在尾巴上的 `Waiting for auth` 之类 UI 文案 |
-| 4 | 账号日志兜底 | 只读取本账号新增的 `Opening auth URL` 行，避免串号或使用旧链接 |
-
-拿到链接后：终端直接画二维码；同时若开了 `wb http`，手机浏览器打开 `http://<局域网IP>:7666/login` 也能看到同一张码。
-
-授权完成由 CLI 自己轮询感知，**不依赖手机回调到本机端口**，所以在远程服务器上也成立。
+拿到链接后：终端直接画二维码；同时若开了 `wb http`，手机浏览器打开 `http://<局域网IP>:7666/login` 也能看到同一张码。登录完成由官方登录页与桥接轮询感知，**不依赖手机回调到本机端口**，所以在远程服务器上也成立。
 
 ### 三种场景怎么选
 
 | 场景 | 推荐做法 |
 |:---|:---|
-| 本机开发（有浏览器） | `wb login`，终端扫码即可 |
-| 局域网服务器 | `wb login` + `wb http --host 0.0.0.0`，手机连同一 WiFi 打开登录页 |
-| 无浏览器的云主机 / 容器 | 本机 `wb login` → `wb export` → 拷到服务器 → `wb import` |
+| 本机开发（有浏览器） | `wb login` 终端扫码，或直接 `wb login --phone <手机号>` |
+| 局域网服务器 | `wb login` + `wb http --host 0.0.0.0`，手机连同一 WiFi 打开登录页；或直接 `--phone` |
+| 无浏览器的云主机 / 容器 | 直接 `wb login --phone <手机号>`；或本机登录后 `wb export` → `wb import` |
 
-第三种是很多人真正会遇到的情况。镜像里连 TUI 都跑不起来（被强制 headless），扫码无从谈起，搬凭证反而最省事：
+需要企业微信 / OneID 等无法用短信完成的登录方式时，可以在有浏览器的机器上登录再搬凭证：
 
 ```bash
 # 你的笔记本
@@ -813,8 +814,8 @@ provider 报的总数拆成 `decodeFrameTokens` / `decodeTextTokens` / `decodeRe
 | 工具 | 作用 |
 |:---|:---|
 | `workbuddy_task` | 核心。把任务交给 WorkBuddy，返回最终文本；文件写到 `cwd` |
-| `workbuddy_login` | 返回二维码（图片 + 终端字符画 + 链接），发起登录 |
-| `workbuddy_login_status` | 查进度；`confirm=true` 可在自动检测失灵时手动确认 |
+| `workbuddy_login` | 返回二维码（图片 + 终端字符画 + 链接），发起官方登录；链接页同时支持扫码与手机号验证码 |
+| `workbuddy_login_status` | 查进度；链接过期或超时后重新调用 `workbuddy_login` |
 | `workbuddy_pool` | 查看号池负载与额度；切策略、启停、调权重、清冷却 |
 | `workbuddy_checkin` | 多账号一键签到：先查活动状态，未领则领取当日积分(`dryRun=true` 只查不领) |
 | `workbuddy_accounts` | 列出 / 切换默认 / 删除账号 |
@@ -842,6 +843,7 @@ provider 报的总数拆成 `decodeFrameTokens` / `decodeTextTokens` / `decodeRe
 ```bash
 wb login --account work     # 公司号
 wb login --account personal # 个人号
+wb login --account work --phone 13800138000  # 手机号验证码登录
 wb accounts use work
 ```
 
@@ -851,12 +853,7 @@ Agent 里也可以指定：`workbuddy_task(..., account: "personal")`。
 
 ### 站点选择
 
-```bash
-wb login --site cn          # 国内站（默认）
-wb login --site intl        # 国际站
-wb login --site enterprise  # 企业专享版
-wb login --site ioa         # 腾讯内网
-```
+官方 plugin handoff 不再按站点区分登录入口，登录链接统一由官方登录页发放。`--site cn|intl|enterprise|ioa` 作为账号元数据保留（兼容旧命令），不再改变请求地址；凭证里的 `domain` 以登录 token 为准。
 
 ## 配置
 
@@ -947,20 +944,16 @@ wb login --site ioa         # 腾讯内网
 不需要。MCP / CLI 任务驱动本机 `codebuddy`，Anthropic / OpenAI API 直接请求 WorkBuddy 上游，二者都能独立运行。
 
 **没有 `codebuddy` 命令，Anthropic / OpenAI API 还能用吗？**
-能。只要账号目录里已有可用扫码凭证，API 不启动 CLI。MCP、`wb task` 和扫码登录流程仍需要 CLI。
+能。登录与 API 都不启动 CLI：只要账号目录里已有凭证（或用 `wb login` / `wb login --phone` 登录），API 就能用。MCP 与 `wb task` 仍需要 CLI。
 
 **Agent 里看不到我让它生成的文件？**
 文件写在 `cwd`，不会自动进入 Agent 上下文。让它 `cat` 或 `read` 一下就行。
 
 **登录一直卡在 waiting_scan？**
-先确认手机上是否真的点了授权；二维码有有效期，超时重新 `wb login`。若 CLI 在你这台机器上根本不渲染 TUI（容器里常见），改用 `wb export` / `wb import`。
+先确认手机上是否真的点了授权；登录链接有有效期，超时重新 `wb login`。也可以直接打开链接在官方登录页输入手机号验证码，或用 `wb login --phone <手机号>` 在终端收验证码。
 
-**Windows 上扫码失败？**
-`node-pty` 是可选的，没装时 Linux/macOS 走系统 `script` 命令，Windows 没有等价物。装一下即可：
-
-```bash
-npm i -g node-pty
-```
+**`wb login --phone` 提示需要图形验证码或 OneID？**
+上游返回 `captcha_required` 时会拒绝自动发送验证码，`oneid_required` 则说明该账号需要企业微信 / OneID 登录。改用不带 `--phone` 的 `wb login`，在官方登录页里完成对应流程即可。
 
 **任务被客户端掐断？**
 多数 MCP 客户端对单次工具调用有超时上限。把 `timeoutMs` 设小一点先拿中间结果，或改用 `wb http --mcp` 走 HTTP 传输。
@@ -1137,8 +1130,7 @@ src/
   websocket.js 原生 WS 帧、Ping/Pong 心跳与连接生命周期
   tool-calls.js DSML 扫描器、结构化 assembler、最终仲裁
   sse.js 任意分块 UTF-8 SSE parser 与 encoder
-  login.js      扫码登录状态机
-  ansi.js       TUI 输出解析 / URL 提取
+  login/        网页登录域（TS：client / credentials / session / sms / types / index）
   runner.js     codebuddy 进程封装 + stream-json 解析
   pool.js       号池状态：选号、记账、冷却、额度、落盘节流与内存缓存
   rate-limit.js 429 恢复时刻解析（Retry-After / x-ratelimit-reset / 报文日期）
@@ -1147,7 +1139,7 @@ src/
   accounts.js   多账号
   transfer.js   凭证导出导入
   install.js    各客户端注册（含 dsh 的 YAML patch 与插件版本对齐）
-  admin.js      号池管理界面（单文件、零外部依赖）
+  admin/        管理页（TS + 原生静态资源：五视图控制台、静态路由与令牌注入；admin.js 仅兼容再导出）
   http.js       登录页 + 管理页 + 号池 API + Anthropic / OpenAI / Responses + WS
 ```
 

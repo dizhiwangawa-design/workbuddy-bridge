@@ -103,6 +103,13 @@ test('管理积分 API 要求管理令牌，拒绝非 GET，并返回完整快�
       assert.ok(snapshot.updatedAt > 0);
       assert.ok(Array.isArray(snapshot.accounts));
       assert.ok(calls.length >= 2);
+      const statsResponse = await adminFetch(baseUrl, '/api/stats?range=today');
+      assert.equal(statsResponse.status, 200);
+      const stats = await statsResponse.json();
+      assert.equal(stats.ok, true);
+      assert.equal(stats.creditUsage.available, true, '积分刷新后统计接口应看到历史点');
+      assert.equal(stats.creditUsage.refreshes >= 1, true);
+      assert.equal(typeof stats.creditUsage.accounts['http-good'], 'object');
       const serialized = JSON.stringify(snapshot);
       assert.equal(serialized.includes('access-http-good'), false, '凭据 token 不能进入 API 响应');
       assert.equal(serialized.includes('refresh-http-good'), false, 'refresh token 不能进入 API 响应');

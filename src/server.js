@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { runTask, cliExists, cliCommand, quickAuthCheck } from './runner.js';
 import { dispatchTask } from './dispatch.js';
 import { poolView, resetCooldown, setStrategy, updateAccount, STRATEGIES } from './pool.js';
-import { startLogin, getSession, latestSession, listSessions } from './login.js';
+import { startLogin, getSession, latestSession, listSessions } from './login/index.ts';
 import {
   listAccounts,
   resolveAccountName,
@@ -139,7 +139,7 @@ export function createServer() {
       title: '扫码登录 WorkBuddy 账号',
       description: [
         '启动 WorkBuddy 的登录流程并返回一张二维码（图片 + 终端字符画 + 链接）。',
-        '请把二维码展示给用户，让用户用 WorkBuddy / 微信扫码完成授权；',
+        '请把二维码或链接展示给用户：用 WorkBuddy / 微信扫码，或打开链接在官方登录页用手机号验证码登录；',
         '之后用 workbuddy_login_status 查询是否登录成功（会持续轮询，通常 5~30 秒）。',
         '不需要本机浏览器，适合远程服务器。',
       ].join(''),
@@ -154,20 +154,9 @@ export function createServer() {
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
     async (args) => {
-      if (!cliExists()) {
-        return {
-          isError: true,
-          content: [
-            text(
-              `找不到 ${cliCommand()}。请先安装 WorkBuddy CLI：\n  npm i -g @tencent-ai/codebuddy-code\n然后重新调用本工具。`,
-            ),
-          ],
-        };
-      }
-
       const session = await startLogin(args);
 
-      // 给 TUI 一点时间渲染出登录链接（多数机器 1~3 秒）
+      // startLogin 已经向官方登录接口申请到 authUrl；这里只等它落到会话上。
       const url = await waitForUrl(session, 15000);
 
       if (!url) {
@@ -176,7 +165,7 @@ export function createServer() {
           isError: true,
           content: [
             text(`还没有拿到登录链接（状态：${snap.status}）。\n${snap.error || ''}`),
-            text('再等几秒后调用 workbuddy_login_status 查询；若一直拿不到，可在本机终端直接运行 codebuddy 手动登录。'),
+            text('再等几秒后调用 workbuddy_login_status 查询；一直拿不到就重新调用 workbuddy_login。'),
             text(jsonBlock(snap)),
           ],
         };
@@ -188,7 +177,7 @@ export function createServer() {
 
       return {
         content: [
-          text(`请用手机扫码授权（账号：${session.account}，站点：${session.site}）\n\n${ascii}`),
+          text(`请用手机扫码，或打开链接在官方登录页用手机号验证码授权（账号：${session.account}，站点：${session.site}）\n\n${ascii}`),
           {
             type: 'image',
             data: base64,
@@ -196,7 +185,7 @@ export function createServer() {
           },
           text(`链接（可在手机浏览器打开）：\n${url}\n\n二维码已保存：${session.qrPath || '(未落盘)'}`),
           text(
-            `sessionId=${session.id}\n完成后状态会自动变为 authorized；也可调用 workbuddy_login_status 查询，或用 confirm=true 手动确认。`,
+            `sessionId=${session.id}\n完成后状态会自动变为 authorized；也可调用 workbuddy_login_status 查询。`,
           ),
         ],
         structuredContent: {
@@ -214,11 +203,9 @@ export function createServer() {
     'workbuddy_login_status',
     {
       title: '查询扫码登录状态',
-      description:
-        '查询 workbuddy_login 的进度。默认返回最近一次登录会话；confirm=true 可手动标记为已完成（自动检测失灵时用）。',
+      description: '查询 workbuddy_login 的进度。默认返回最近一次登录会话。',
       inputSchema: {
         sessionId: z.string().optional().describe('登录会话 id，不填则取最近一次'),
-        confirm: z.boolean().optional().describe('用户确认已扫码完成，直接标记为已登录'),
         waitSeconds: z.number().int().min(0).max(120).optional().describe('最多等待多少秒，默认 3'),
       },
       annotations: { readOnlyHint: false },
@@ -229,10 +216,8 @@ export function createServer() {
         return { isError: true, content: [text('没有进行中的登录会话，请先调用 workbuddy_login。')] };
       }
 
-      if (args.confirm) session.confirmManually();
-
       const waitMs = (args.waitSeconds ?? 3) * 1000;
-      if (waitMs > 0 && !['authorized', 'failed', 'timeout', 'cancelled', 'already_logged_in'].includes(session.status)) {
+      if (waitMs > 0 && !['authorized', 'failed', 'timeout', 'cancelled'].includes(session.status)) {
         await Promise.race([session.wait(), new Promise((r) => setTimeout(r, waitMs))]);
       }
 

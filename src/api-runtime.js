@@ -385,6 +385,7 @@ function normalizeBody(body, config, headers = null) {
       body,
       hasToolLoop: anthropicHasToolLoop(body),
     }),
+    classifierModel: config.classifierModel,
   });
   for (const warning of converted.warnings) {
     warn(
@@ -401,7 +402,9 @@ function normalizeBody(body, config, headers = null) {
   }
   return {
     ...converted,
-    requestBody: candidate,
+    // 分类器改写模型后，requestBody.model 与出站 body 同步，保证选号、目录与上游请求一致。
+    requestBody: { ...candidate, model: converted.normalized.model ?? candidate.model },
+    isClassifierRequest: Boolean(converted.normalized.isClassifierRequest),
     stream: body?.stream === true,
   };
 }
@@ -1040,6 +1043,8 @@ export function createAnthropicRuntime({
     }
 
     function applyReasoningEffort(credentials) {
+      // 分类器固定 requestedEffort='none'，resolveRequestedEffort 对显式 none 不会走目录映射，
+      // 但仍要保留目录声明：目录明确声明不支持推理（form:none,known:true）时应删掉字段而非发 none。
       const declaration = reasoningCatalogue?.getDeclaration({
         accountId: account,
         credentials,
@@ -1415,6 +1420,13 @@ export function createAnthropicRuntime({
     };
   }
 
+  function switchClassifierModel(targetBody, model) {
+    targetBody.requestBody.model = model;
+    targetBody.normalized.model = model;
+    targetBody.normalized.requestedEffort = 'none';
+    if (targetBody.body && typeof targetBody.body === 'object') targetBody.body.model = model;
+  }
+
   function probeResponse() {
     return {
       headersSent: false,
@@ -1564,11 +1576,14 @@ export function createAnthropicRuntime({
     const tried = [];
     let lastFailure = null;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const classifierFallbackModel = normalized.isClassifierRequest
+      ? String(config.classifierFallbackModel || '').trim()
+      : '';
+    let classifierModelSwitched = false;
+    const attemptLimit = maxAttempts + (classifierFallbackModel ? 4 : 0);
+
+    for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
       let acquired = acquireAccount({ exclude: tried, model: normalized.requestBody.model });
-      // 并发满时排队等一会儿；冷却/未登录不会因为等待而变好。
-      // 有号的常规路径不进这个分支，因此不会多让出一个微任务（中断监听是在
-      // 进入执行阶段后才注册的，多一次 await 就会漏掉它）。
       if (!acquired.lease && acquired.retryableNow) {
         acquired = await waitForBusyAccount(acquireAccount, {
           exclude: tried,
@@ -1577,6 +1592,14 @@ export function createAnthropicRuntime({
       }
       const { lease, reason } = acquired;
       if (!lease) {
+        // 主审核模型在冷却期拿不到号时先切兜底模型，不能因没发起过请求就直接 503。
+        if (classifierFallbackModel && !classifierModelSwitched
+          && classifierFallbackModel !== normalized.requestBody.model
+          && (lastFailure?.code === 'RATE_LIMITED' || !tried.length)) {
+          switchClassifierModel(normalized, classifierFallbackModel);
+          classifierModelSwitched = true;
+          continue;
+        }
         if (!tried.length) {
           throw new ApiError(503, `号池里没有可用账号（${reason}）`, {
             type: 'overloaded_error',
@@ -1586,7 +1609,7 @@ export function createAnthropicRuntime({
         break;
       }
       tried.push(lease.account);
-      debug(`anthropic api → ${lease.account}（第 ${attempt + 1} 次）`);
+      debug(`anthropic api → ${lease.account}（第 ${attempt + 1} 次，model=${normalized.requestBody.model}）`);
       const result = await executeAttempt({
         req,
         res,
@@ -1601,6 +1624,14 @@ export function createAnthropicRuntime({
       if (result.started) return result;
       lastFailure = result.error;
       if (!result.error?.retryable) break;
+      if (lastFailure.code === 'RATE_LIMITED' && classifierFallbackModel
+        && !classifierModelSwitched
+        && classifierFallbackModel !== normalized.requestBody.model) {
+        switchClassifierModel(normalized, classifierFallbackModel);
+        classifierModelSwitched = true;
+        tried.length = 0;
+        continue;
+      }
       // 限流且没有别的号可用：换号等于原地重试，只会把 429 放大。
       // 直接把 429 和 Retry-After 透给客户端。
       if (lastFailure.code === 'RATE_LIMITED' && !hasAnotherAccount(tried, normalized.requestBody.model)) break;

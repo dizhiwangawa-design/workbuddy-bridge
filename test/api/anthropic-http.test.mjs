@@ -2439,6 +2439,234 @@ test('Chat 租约把上游缓存命中写进号池记账字段', async () => {
 });
 
 
+test('安全分类器请求通过 /v1/messages 时按 classifierModel 与 low 推理发往上游，普通请求不改写', async (t) => {
+  const upstreamModels = [];
+  const upstreamEfforts = [];
+  const { baseUrl } = await startFixture(t, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      upstreamModels.push(body.model);
+      upstreamEfforts.push(body.reasoning_effort);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"<severity>5</severity>"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":5}}\n\n'
+        + 'data: [DONE]\n\n',
+      );
+    });
+  });
+  settings.updateApiSettings({ classifierModel: 'glm-5.3-flash' });
+  const headers = { 'content-type': 'application/json' };
+  const classifierRes = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: 'kimi-k3.2-flash',
+      max_tokens: 64,
+      thinking: { type: 'adaptive', display: 'omitted' },
+      output_config: { effort: 'high' },
+      system: 'You are a security monitor for autonomous AI coding agents.\n\nRules: ...',
+      messages: [{ role: 'user', content: 'review tool call' }],
+    }),
+  });
+  assert.equal(classifierRes.status, 200);
+  await classifierRes.text();
+  const normalRes = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: 'kimi-k3.2-flash',
+      max_tokens: 64,
+      output_config: { effort: 'high' },
+      thinking: { type: 'adaptive' },
+      messages: [{ role: 'user', content: 'hello' }],
+    }),
+  });
+  assert.equal(normalRes.status, 200);
+  await normalRes.text();
+  assert.equal(upstreamModels[0], 'glm-5.3-flash');
+  assert.equal(upstreamEfforts[0], 'none');
+  assert.equal(upstreamModels[1], 'kimi-k3.2-flash');
+  assert.equal(upstreamEfforts[1], 'high');
+});
+
+
+test('安全分类器主模型限流 429 时自动切换到 classifierFallbackModel 重试', async (t) => {
+  const upstreamModels = [];
+  const upstreamEfforts = [];
+  const { baseUrl } = await startFixture(t, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      upstreamModels.push(body.model);
+      upstreamEfforts.push(body.reasoning_effort);
+      if (body.model === 'hy4.1-flash') {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'model quota exhausted' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"<severity>5</severity>"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":5}}\n\n'
+        + 'data: [DONE]\n\n',
+      );
+    });
+  });
+  settings.updateApiSettings({
+    classifierModel: 'hy4.1-flash',
+    classifierFallbackModel: 'hy4.1-flash-paid',
+  });
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'kimi-k3.2-flash',
+      max_tokens: 64,
+      thinking: { type: 'adaptive', display: 'omitted' },
+      system: 'You are a security monitor for autonomous AI coding agents.\n\nRules: ...',
+      messages: [{ role: 'user', content: 'review tool call' }],
+    }),
+  });
+  assert.equal(response.status, 200, await response.text());
+  assert.deepEqual(upstreamModels.slice(0, 2), ['hy4.1-flash', 'hy4.1-flash-paid']);
+  assert.deepEqual(upstreamEfforts.slice(0, 2), ['none', 'none']);
+});
+
+
+test('分类器遇到目录声明不支持推理的模型时删除 reasoning_effort 字段而非发送 none', async (t) => {
+  let upstreamBody = null;
+  const { baseUrl } = await startFixture(t, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      upstreamBody = JSON.parse(raw);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"<block>no</block>"},"finish_reason":"stop"}],'
+        + '"usage":{"prompt_tokens":80,"completion_tokens":8}}\n\n'
+        + 'data: [DONE]\n\n',
+      );
+    });
+  }, {
+    reasoningCatalogue: declarationCatalogue({
+      form: 'none',
+      efforts: [],
+      declaredEffort: null,
+      defaultEffort: null,
+      canDisableThinking: true,
+      known: true,
+    }),
+  });
+  settings.updateApiSettings({ classifierModel: '', classifierFallbackModel: '' });
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'hunyuan-chat',
+      max_tokens: 512,
+      system: 'You are a security monitor for autonomous AI coding agents.\n\nRules: ...',
+      messages: [{ role: 'user', content: 'review' }],
+    }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(Object.hasOwn(upstreamBody, 'reasoning_effort'), false);
+});
+
+
+test('分类器请求不受目录 supportedEfforts 抬档影响，固定下发 none 且不泄漏推理正文', async (t) => {
+  const upstreamEfforts = [];
+  const { baseUrl } = await startFixture(t, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      upstreamEfforts.push(JSON.parse(raw).reasoning_effort);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"reasoning_content":"long internal thought"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{"content":"<block>no</block>"},"finish_reason":"stop"}],'
+        + '"usage":{"prompt_tokens":80,"completion_tokens":8}}\n\n'
+        + 'data: [DONE]\n\n',
+      );
+    });
+  }, {
+    reasoningCatalogue: declarationCatalogue({
+      form: 'supported',
+      efforts: ['high'],
+      declaredEffort: null,
+      defaultEffort: 'high',
+      canDisableThinking: false,
+    }),
+  });
+  settings.updateApiSettings({ classifierModel: '', classifierFallbackModel: '' });
+  const response = await fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'hy4.1-flash-paid',
+      max_tokens: 512,
+      thinking: { type: 'adaptive', display: 'omitted' },
+      output_config: { effort: 'high' },
+      system: 'You are a security monitor for autonomous AI coding agents.\n\nRules: ...',
+      messages: [{ role: 'user', content: 'review' }],
+    }),
+  });
+  const body = await response.json();
+  assert.equal(response.status, 200);
+  assert.deepEqual(upstreamEfforts, ['none']);
+  assert.equal(JSON.stringify(body.content).includes('long internal thought'), false);
+});
+
+
+test('分类器主模型处于冷却期时后续分类器请求直接切兜底模型而不是 503', async (t) => {
+  const upstreamModels = [];
+  const { baseUrl } = await startFixture(t, (req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    req.on('end', () => {
+      const body = JSON.parse(raw);
+      upstreamModels.push(body.model);
+      if (body.model === 'hy4.1-flash') {
+        res.writeHead(429, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'rate limit 429' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(
+        'data: {"choices":[{"delta":{"content":"<block>no</block>"}}]}\n\n'
+        + 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":8}}\n\n'
+        + 'data: [DONE]\n\n',
+      );
+    });
+  });
+  settings.updateApiSettings({
+    classifierModel: 'hy4.1-flash',
+    classifierFallbackModel: 'hy4.1-flash-paid',
+    queueWaitMs: 0,
+  });
+  const sendClassifier = () => fetch(`${baseUrl}/v1/messages`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: 'kimi-k3.2-flash',
+      max_tokens: 128,
+      thinking: { type: 'adaptive', display: 'omitted' },
+      system: 'You are a security monitor for autonomous AI coding agents.\n\nRules: ...',
+      messages: [{ role: 'user', content: 'review tool call' }],
+    }),
+  });
+  const first = await sendClassifier();
+  assert.equal(first.status, 200, await first.text());
+  const beforeSecond = upstreamModels.length;
+  const second = await sendClassifier();
+  assert.equal(second.status, 200);
+  assert.deepEqual(upstreamModels.slice(beforeSecond), ['hy4.1-flash-paid']);
+});
+
+
 test('Anthropic 流式 message_delta 用上游真实 input_tokens 覆盖估算值', async (t) => {
   const { baseUrl } = await startFixture(t, (_req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });

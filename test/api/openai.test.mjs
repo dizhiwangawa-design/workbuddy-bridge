@@ -193,6 +193,29 @@ test('OpenAI 请求转换为上游流式请求并保留文本消息', () => {
   assert.deepEqual(input, before);
 });
 
+test('OpenAI 历史思考归一化到 reasoning_content，thinking part 不留在正文', () => {
+  const prepared = prepareOpenAIRequest({
+    messages: [
+      { role: 'user', content: '先读文件' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '先看入口' },
+          { type: 'text', text: '好的' },
+        ],
+        reasoning: '先看入口',
+      },
+      { role: 'user', content: '继续' },
+      { role: 'assistant', content: '已完成', reasoning_content: '先看入口' },
+    ],
+  });
+  const [, first, , second] = prepared.body.messages;
+  assert.equal(first.content, '好的');
+  assert.equal(first.reasoning_content, '先看入口');
+  assert.equal('reasoning' in first, false);
+  assert.equal('reasoning_content' in second, false);
+});
+
 test('OpenAI tools、tool_choice 与历史 tool 往返可转换为上游格式', () => {
   const tool = {
     type: 'function',

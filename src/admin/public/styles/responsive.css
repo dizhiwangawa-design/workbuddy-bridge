@@ -1,27 +1,64 @@
-/* 断点样式。必须最后加载，覆盖 dashboard.css 的栅格。 */
-  @media(max-width:1180px){
-    .kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
-    .panels{grid-template-columns:minmax(0,1fr)}
-    .feed{max-height:260px}
+/* ============================================================================
+   Responsive
+   ============================================================================ */
+@media (max-width: 1260px) {
+  .bento-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .kpi-hero { grid-column: span 2; }
+  .bento-bottom { grid-template-columns: 1fr 1fr; }
+  .bento-bottom > :first-child { grid-column: span 2; }
+}
+@media (max-width: 1020px) {
+  .bento-main { grid-template-columns: 1fr; }
+  .gw-grid, .heat-charts { grid-template-columns: 1fr; }
+  .clf-layout { grid-template-columns: 1fr; }
+  .clf-layout { grid-template-columns: 1fr; }
+  .heat-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 820px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar {
+    position: fixed;
+    left: 0; top: 0; bottom: 0;
+    transform: translateX(-105%);
+    transition: transform 240ms var(--ease);
+    box-shadow: var(--shadow-lg);
   }
-  @media(max-width:900px){
-    .api-grid{grid-template-columns:minmax(0,1fr);padding:0 11px}
-  }
-  @media(max-width:720px){
-    .wrap{padding:16px 13px 44px}
-    header{gap:10px}
-    .head-right{width:100%}
-    .seg{overflow-x:auto;width:100%;justify-content:flex-start}
-    .seg button{padding:5px 9px;font-size:12px}
-    .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
-    .kpi{min-height:140px;padding:11px 12px 8px}
-    .kpi-v{font-size:20px}
-    .kpi-lines{font-size:10px}
-    .grid{grid-template-columns:minmax(0,1fr)}
-    .kpis2{gap:4px}
-    .heat-inner{gap:14px}
-    .heat-stats{grid-template-columns:repeat(2,1fr);gap:10px 24px}
-    .feed-row .mdl{max-width:36%}
-    .api-config-grid,.api-fields{grid-template-columns:minmax(0,1fr)}
-    .api-field.wide{grid-column:auto}
-  }
+  .sidebar.mobile-open { transform: translateX(0); }
+  .menu-toggle { display: inline-flex; }
+  .topbar { padding: 0 14px; gap: 8px; height: auto; min-height: 58px; flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; }
+  .seg { overflow-x: auto; max-width: 100%; }
+  .cmd-trigger span, .cmd-trigger .kbd { display: none; }
+  .content { padding: 14px 14px 40px; }
+  .bento-kpis { grid-template-columns: 1fr 1fr; }
+  .kpi-hero { grid-column: span 2; }
+  .bento-bottom { grid-template-columns: 1fr; }
+  .bento-bottom > :first-child { grid-column: span 1; }
+  .pool-grid { grid-template-columns: 1fr; }
+  .cfg-checks, .cfg-fields { grid-template-columns: 1fr 1fr; }
+  .clf-inputs { grid-template-columns: 1fr; }
+  .clf-inputs { grid-template-columns: 1fr; }
+  .cfg-switch-grid { grid-template-columns: 1fr 1fr; }
+  .key-card { grid-template-columns: minmax(0, 1fr) auto; }
+  .key-card-usage { grid-column: 1 / -1; }
+  .field.wide { grid-column: span 2; }
+}
+@media (max-width: 520px) {
+  .bento-kpis { grid-template-columns: 1fr; }
+  .kpi-hero { grid-column: span 1; }
+  .cfg-checks, .cfg-fields { grid-template-columns: 1fr; }
+  .cfg-switch-grid { grid-template-columns: 1fr; }
+  .field.wide { grid-column: span 1; }
+  .key-item { grid-template-columns: 8px minmax(0, 1fr); }
+  .key-card { grid-template-columns: minmax(0, 1fr) auto; }
+  .acc-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .acc-metric, .acc-metric:nth-child(-n+4), .acc-metric:nth-child(n+5) { border-bottom: 1px solid var(--line) !important; }
+  .acc-metric:nth-child(2n) { border-top: 0 !important; border-left: 1px solid var(--line) !important; }
+  .acc-metric:nth-child(2n+1) { border-left: 0 !important; }
+  .acc-metric:nth-child(n+7) { border-bottom: 0 !important; }
+  .acc-fact-expire { margin-left: 0; flex-basis: 100%; }
+  .probe-metrics, .trace-token-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trace-speed-row { grid-template-columns: 1fr 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

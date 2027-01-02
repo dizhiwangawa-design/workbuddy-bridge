@@ -2,8 +2,68 @@
 
 ## Unreleased
 
+### Docs
+
+- 新增 [`docs/admin-console-handoff.md`](docs/admin-console-handoff.md)：新管理控制台替换原 `/admin` 的可执行接入步骤、自动化门禁与浏览器验收标准、回滚方案与排障速查。
+
 ### Fixed
 
+- **趋势图曲线改用共享切线的单调三次插值，消除折角。** `format.smoothPath` 过去逐段独立钳制控制点，
+  同一顶点两侧切线不相等，真实「今日」序列有 4 处、31 点序列有 12 处折角；现在按 Fritsch–Carlson
+  加权调和平均求每个顶点的共享切线（极值/平台取 0，并按 3×割线斜率夹住），曲线 C1 连续且仍在相邻点区间内，
+  不影响「全 0 / 平台后突变不掉到基线下」的既有约束。Telemetry Series 与总览 KPI 小图共用该函数，两处同时受益。
+- **30 天窗口的 x 轴末点标签不再叠字。** 末点必留，而它与前一个中段刻度只隔约 29px；新增纯函数
+  `format.pickTicks(xs, minGap)`，从右往左淘汰过近的候选刻度（最小间隔 52px）。
+
+- **历史思考不再被整条丢弃，而是归一化后经独立 `reasoning_content` 回传。** 三条协议过去
+  都会丢掉客户端回传的历史思考（Chat 重建消息时丢字段、Anthropic 丢 `thinking` 块、
+  Responses 丢 `reasoning` item），模型每轮都要重新推导计划与约束，长链路多步任务会
+  遗忘上一轮的结论。现在统一走 `src/protocols/reasoning-history.ts`：把别名、`content`
+  数组里的 thinking part、跨轮重复副本折叠成单份 `reasoning_content`（去空、去重）；
+  Anthropic 不回放 `signature` / `redacted_thinking` 密文；Responses 的 reasoning 摘要
+  挂到同一轮 assistant 消息（优先工具调用块）。历史思考始终留在独立字段，不折进正文，
+  避免模型把思考当成自己上一轮说过的话并继承格式（`<prior_reasoning>` 泄漏的根因）。
+
+- **Telemetry Series 主趋势图统一到 KPI 小图的视觉语言。** 面积渐变加厚（单序列 0.30 / 多序列首条 0.26、叠加 0.16），底部补独立实线基线（网格虚线从 1 档起画避免重复），描边加圆滑衔接与末端高亮点；空态高度与 300px 图表对齐。
+
+- **总览 KPI 迷你曲线与主趋势图视觉优化。** `sparkSvg` 从折线改为单调钳制的平滑贝塞尔曲线，配套渐变面积与基线；`viewBox` 定为 `160×48` 并让 `.kpi-spark` 内容与之一比一（高度 `60px`、`padding-top: 12px`），纵向缩放严格为 1，彻底消除非等比拉伸造成的「生硬、被压扁」；主趋势图高度 `274px → 300px`、顶部留白 `18px → 24px`、峰值余量 `1.16 → 1.25`，曲线更舒展；「缓存命中率」卡片小图改为按 `cacheRead/tin` 计算真实命中率，不再误画缓存读取量。
+
+- **时序图 tooltip 跟随鼠标平滑移动，曲线不再越过零基线。** `chart-tip` 由固定 `top:18px` 的两档跳变改为按指针坐标计算 `--tip-x`/`--tip-y`（自动左右翻转、边界钳制），用 `transform` + `140ms cubic-bezier` 平滑跟随；`smoothPath` 的 Catmull-Rom 控制点 y 钳制在相邻两点区间内，修复「请求数」等全 0 或平台后突变时曲线下穿 x 轴的问题；`sparkSvg` 与柱状图空桶统一以 0 为基线，0 值不再悬空或画出 1px 假柱体。补 3 项回归用例。
+
+- **管理页模块入口与脚本图修复，新五视图控制台正式落地。** 修复 `app.js` 从不导出
+  `$/state` 的模块导入 `core.ts` 的符号时整张 ES 模块图拒绝执行的问题：入口只从
+  `core.ts` 引 `$/state`、从 `controller.ts` 引控制器函数；前端模块除入口 `app.js` 外
+  全部改为 `.ts`（服务端经 `stripTypeScriptTypes` 下发，发布构建由 `tsc` 编译并由静态路由
+  做 `.js ↔ .ts` 同名回退）。`turn-architecture` 新增护栏用例扫描 `.ts`/`.js` 脚本图并用 AST
+  核对所有非类型具名导入都在目标模块真实导出。
+- **网关子开关与总开关解耦、日志暂停与真实解码速度、签到刷新积分。** 关闭 API 总开关不再把
+  `anthropic` / `openai` 配置复选框改成未勾选，点「保存配置」也不会覆盖子开关布尔值；
+  实时请求「暂停实时」期间冻结表格快照不再被轮询重绘；日志「速度」列改为真实解码速度
+  `tout / decodeMs`（后端 `stats.events` 新增 `ttftMs` / `decodeMs` 字段，未采样显示 `—`，
+  不再用端到端 `ms` 硬算）；签到成功后立即穿透 30 秒 TTL 刷新积分并更新卡片「今日已签到」态；
+  账号卡换回原稿 `.acc-card` 结构并展示 `creditUsage` 单账号区间消耗与「积分」主图指标；热力图月份标签
+  与周格子用同一套 `grid-template-columns` 对齐，24 小时柱改用 `stats.hourlyCalls24h` 真实小时桶。
+- **账号卡「测试」改为直连上游探测，不再启动 `codebuddy` CLI。** 新增 `admin/probe.ts`
+  `probeDirectAccount`：先预检凭证，再锁定目标账号本身经 OpenAI 运行时直连上游
+  `/v2/chat/completions`，结果带 `direct: true`；目标账号限流/失败时不偷偷换其他号，
+  未登录账号直接返回 `AUTH_REQUIRED` 且不请求上游。
+- 新增 Claude Code 安全分类器（auto 模式审核）请求优化：识别安全监控器系统提示后将分类器请求的推理档位固定为 `none`（关闭推理思考，实测消除 hy4 单次审核思考上千 token 导致的 10 秒以上延迟）；新增 `apiCompat.classifierModel` 配置（管理页「API 兼容」→「安全审核模型」或 PATCH `/api/api-compat` 修改，留空默认跟随客户端请求模型），非空时自动将分类器请求的出站模型改写为指定模型，普通对话请求不受影响；同时支持 `classifierFallbackModel` 兜底模型（管理页「审核触限兜底模型」），当分类器主模型返回限流或额度耗尽（`RATE_LIMITED`）时自动切换到兜底模型重试。
+
+- **Claude Code 2.1+（auto 模式与多轮工具）接入 WorkBuddy 兼容修复。** 桥接 Anthropic
+  适配器现在支持 `thinking.type: "adaptive"`（配合 `output_config.effort` 映射推理档位，`display: "omitted"` 时不向客户端输出 thinking 块）与消息内 `role: "system"`（在 `tool_use` 与 `tool_result` 之间出现时顺延到该批工具结果之后，不破坏配对）。
+  `cache_control` 仅作为 KV 缓存断点提示在归一化时剥离、不再返回 400（修复 Claude Code
+  安全分类器硬编码 `cache_control` 导致 auto 模式所有 Write/Edit/Bash 报 `temporarily unavailable`）；
+  `tool_result` 内的图片提取到紧随其后的 `user` 消息以 `image_url` 发给支持视觉的模型，
+  `tool_reference` 等非文本块转为可读文本而不再报 400。`channelSanitize` 新增剥离
+  Claude Code 计费头行与 Agent SDK / CLI 身份句，并在剥离后剔除空 `system` 消息，避免上游 11128 渠道拦截。
+
+- **Responses 历史里的空内容消息不再触发上游 502。** DSH 等客户端会把失败或
+  空白回合留下的空文本助手消息（`output_text: ""`）继续带在历史里；
+  WorkBuddy 上游收到空 `content` 会直接返回 400
+  （`a message has empty content, please check the conversation history and retry`），
+  之后该会话每次续发都失败。现在构造上游 `messages` 时跳过空文本 / 纯空白的
+  user / assistant 消息（带图片的 parts 与带工具调用的助手块不受影响），
+  并补充了两条回归用例。
 - **单个大流帧不再把响应打断。** 发送预算原先把 `writableLength` 与 `pendingBytes` 相加，
   而两者统计的是同一批在途字节，等效上限只有 `hardBytes` 的一半：约 515 KB 的帧能过，
   紧接着的那次写入就把流拆了。现在取两者较大值作为在途峰值，1 MiB 以内的帧完整送达，
@@ -13,8 +73,54 @@
   会被中途切断，`message_delta` 的 usage 退化成 bytes/3 估算而不是上报值。现在每个新
   chunk 都重新计时，静默才让宽限到期切断；`finishGraceMs` 默认值 2000 → 5000。
 
+- **弹窗二维码盒不再遮挡授权链接；单桶区间图表路径合法。** `.qr-box` 去掉固定 196px 高度（改为自适应），
+  修复二维码下方「在浏览器打开官方授权页」链接溢出被状态行盖住点不动的问题；`.modal` 增加 `max-height`
+  与纵向滚动适配小屏；`smoothPath` 单点返回 `M` 指令并让主图在只有 1 个桶（如零点~1 点的「今日」）时画圆点，
+  修复单桶窗口拼出非法 SVG `<path>` 导致 `console.error` 的问题。
+
+- **API 网关滑块化与探测卡片、账号卡改版与 Trace 追踪升级。**
+  - 「API 总开关与兼容策略」的 9 个复选框统一改为与全站一致的 `.switch` 滑块开关（`role="switch"` + `aria-checked`，保留 `data-api-config` 属性），拨动单项立即保存生效；「保存配置」仍管理上游地址与超时文本项。
+  - 网关「测试 OpenAI 文本 / 测试 Anthropic 工具」结果升级为结构化探测卡：成功展示往返耗时、命中账号、返回码与测试范围，失败展示脱敏错误码与针对性排查建议（如 `tools_disabled` 提示打开工具滑块、`AUTH_REQUIRED` 提示重新登录），探测中显示加载态；客户端密钥列表重排为带协议徽章与用量摘要的卡片。
+  - 账号卡去掉顶部 2px 状态装饰色条，积分区重排为「大字号主余额 + 周期进度条 → 签到/区间消耗/过期 → 周期用量明细」三层，8 项指标改为 4×2 细分隔网格，底部拆为并发/权重调节条与操作按钮行。
+  - Trace 详情抽屉升级：新增脱敏「请求结构摘要」（消息条数、角色分布、工具声明、提示词字符规模，由后端 `src/trace-context.js` 在请求上下文中采集，不记录任何正文或工具入参）、按 `traceId` 聚合的「调度与尝试时间线」（展示首次尝试 → 换号/同号重试各轮账号、耗时与状态码）、「耗时分解」瀑布（首字/解码/收尾）以及「在日志中筛选此账号」快捷动作。
+
+- **网关新增「Claude Code 安全审核」面板，接入安全审核模型与审核触限兜底模型。** 管理页
+  「API 网关 → 协议卡与通用设置」之间新增与全站视觉一致的审核策略面板：两个可编辑模型输入框
+  （安全审核模型（Claude Code）、审核触限兜底模型）、实时生效链路预览（审核请求模型 →
+  `effort = none` 关闭推理 → `<block>` / `<severity>` 审核结论 → 触限兜底分支）、
+  独立「保存审核配置」按钮（只 PATCH 这两个字段，不覆盖其他兼容策略；未保存草稿不被 5 秒轮询冲掉），
+  并自动从 `/v1/models` 拉取候选模型补全。后端语义同步合入：`apiCompat.classifierModel` /
+  `classifierFallbackModel` 默认留空（空＝跟随客户端请求模型／不切兜底），识别 Claude Code
+  auto 模式安全分类器请求（`AUTO_MODE_CLASSIFIER_MARKER`），固定 `requestedEffort = 'none'`
+  关闭思考、仅对分类器请求改写出站 `model`，主模型 429 或冷却拿不到号时切到兜底模型重试
+  （普通对话请求完全不受影响）。
+- **管理页刷新不再因地址栏 token 被抹除而报「需要管理令牌」。** 首次凭 `?token=` 验证进入后，令牌会保存在当前浏览器的 `localStorage`（不种 Cookie、不回写 URL，API 仍只走 `x-wb-token` 请求头），F5 刷新或直接访问裸 `/admin` 时自动携带恢复；裸访问未存令牌或缓存令牌失效时返回状态码仍为 401 的内联令牌输入页（校验令牌后再进入），不再只是一行纯文本死胡同。
+
 ### Changed
 
+- **管理页支持官方 handoff 扫码与手机号验证码登录双入口，补全 SMS REST。** 「添加账号 / 登录」弹窗
+  改为官方授权文案（微信扫码或官方页输入手机号验证码），`failed` / `timeout` 常驻展示具体
+  脱敏错误并提供重试按钮；同时接入 `/api/login/sms/start|send|verify`（仅 POST、校验管理令牌、
+  请求体 16 KiB 上限、不回显 token），直接复用 `login/index.ts` 的 `startSmsLogin` / `sendSmsCode` /
+  `verifySmsLogin`（含 `confirm_bind` 自动确认、`captcha_required` 提示改用扫码），成功后刷新积分。
+
+- **登录改为官方 plugin handoff + 手机验证码，不再依赖 `codebuddy` CLI。**
+  `wb login` / `workbuddy_login` 直接请求 `POST /v2/plugin/auth/state` 申请官方
+  登录链接并轮询 `/v2/plugin/auth/token`；官方登录页同时支持微信扫码与手机号
+  验证码，所以二维码与短信不再需要两套浏览器入口。新增
+  `wb login --phone <手机号>`，直接走 `/auth-v2/realms/copilot/signin/phone/*`
+  与 `/finalize` 换 token；`confirm_bind` 自动确认绑定，`oneid_required` 与
+  `captcha_required` 给出明确改用二维码/浏览器登录的提示。
+  旧实现用伪终端驱动 `codebuddy` TUI，并每 6 秒拉起一次 `codebuddy -p` 探测
+  登录态（`verifyByProbe`）；CLI 每次启动都会立即触发 `AuthRefresh`，与登录
+  会话共享一次性轮换的 refresh token，冲突后会以 12153 吊销整条令牌链。新
+  `src/login/` 域（TS：client / credentials / session / sms / types / index）
+  只走官方 HTTP 接口，删除了 `src/login.js`、`src/pty.js`、`src/ansi.js`，
+  `LoginSession` 不再有 `verifyByProbe` / `confirmManually`。`workbuddy_login`
+  不再要求本机存在 `codebuddy`，`workbuddy_login_status` 移除 `confirm` 参数，
+  登录状态机去掉 `already_logged_in` / `choosing_method`；`apiCompat.loginBaseUrl`
+  纳入上游地址校验。验证：`test/api/login.test.mjs`（6 项）+
+  `turn-architecture` 的登录域边界与「不再驱动 CLI / PTY」用例。
 - **号池并发满时排队等待，而不是立刻 503。** 新增 `apiCompat.queueWaitMs`（默认 5000）
   控制等多久，必要时退避重试选号（150 ms 起、800 ms 封顶），仍无可用账号才回
   `503 POOL_EMPTY`；显式 0 恢复「立刻失败」。只有「有账号只是并发满」才等待，冷却与
@@ -24,6 +130,7 @@
 
 ### Features
 
+- **官方积分用量历史与分账号统计。** 每次积分刷新按官方周期已用量差值记录消耗，周期回补单列重置；失败、未知、不限量、缓存命中和迟到查询不制造消耗，历史按小时/天桶持久化在 `pool.series.creditHistory`。管理页总积分卡新增周期用量条和区间统计，趋势图新增积分视图，账号卡显示各自的区间消耗、刷新与重置。`/api/stats` 返回 `creditUsage`，重新加载后仍可按当前 range 查看完整报告。
 - **官方积分查询与 30 秒刷新。** 新增 `src/credits/` 域，管理页通过
   `GET /api/credits` 显示各账号的个人 / 企业官方可用积分、最近用量（已用 / 总量）、
   过期时间与最近刷新时间；页面固定每 30 秒刷新，手动刷新会带 `refresh=1` 穿透服务端
@@ -52,11 +159,16 @@
   - **401 只刷新一次、重试一次**，之后收敛为 `auth_required`，不会反复刷新。
   - **outcome 区分 `claimed` / `preview` / `already_claimed`**：`preview` 是
     「只查了状态、当日尚未领取」，与「已领取」分开，避免看板显示假话。
+  - **按线上实测纠正「已签到」业务码**：真实响应是 HTTP 400 + `code 10001`
+    「今天已签到，请明天再来」（规格文档写的是 1001）。该判定必须在
+    「HTTP 非 200 → 失败」之前，否则已签到的号会被标成失败；1001 与 10001
+    都归 `already_claimed`，并补了回归用例。`429`（短时间连打被限流）给出
+    「请求过于频繁，请稍后重试」。
   签到基址由 `apiCompat.checkinBaseUrl` 配置（默认
   `https://www.workbuddy.cn`），与聊天上游分开但走同一套主机校验。
   企业账号在客户端侧就没有签到入口，这里同样不发请求，直接判
   `unsupported_account`。
-  验证：`test/api/checkin.test.mjs`（11 项）+ `turn-architecture` 的域边界用例。
+  验证：`test/api/checkin.test.mjs`（12 项）+ `turn-architecture` 的域边界用例。
 
 ### Architecture
 
@@ -578,6 +690,12 @@
 
 ### Changed
 
+- **管理页支持官方 handoff 扫码与手机号验证码登录双入口，补全 SMS REST。** 「添加账号 / 登录」弹窗
+  改为官方授权文案（微信扫码或官方页输入手机号验证码），`failed` / `timeout` 常驻展示具体
+  脱敏错误并提供重试按钮；同时接入 `/api/login/sms/start|send|verify`（仅 POST、校验管理令牌、
+  请求体 16 KiB 上限、不回显 token），直接复用 `login/index.ts` 的 `startSmsLogin` / `sendSmsCode` /
+  `verifySmsLogin`（含 `confirm_bind` 自动确认、`captcha_required` 提示改用扫码），成功后刷新积分。
+
 - **The continuation nudge applies to coding agents and tool loops, not to every
   request that declares tools.** `continuationNudge: true` now means `auto`:
   inject only when the request is recognised as a coding agent (`originator:
@@ -751,6 +869,12 @@
   re-folded rather than mixed. Deployment lives in that directory's README.
 
 ### Changed
+
+- **管理页支持官方 handoff 扫码与手机号验证码登录双入口，补全 SMS REST。** 「添加账号 / 登录」弹窗
+  改为官方授权文案（微信扫码或官方页输入手机号验证码），`failed` / `timeout` 常驻展示具体
+  脱敏错误并提供重试按钮；同时接入 `/api/login/sms/start|send|verify`（仅 POST、校验管理令牌、
+  请求体 16 KiB 上限、不回显 token），直接复用 `login/index.ts` 的 `startSmsLogin` / `sendSmsCode` /
+  `verifySmsLogin`（含 `confirm_bind` 自动确认、`captcha_required` 提示改用扫码），成功后刷新积分。
 
 - OpenAI Chat Completions and Responses now normalize `reasoning_effort` against
   the selected model's upstream capability declaration.

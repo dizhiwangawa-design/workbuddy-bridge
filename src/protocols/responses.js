@@ -9,6 +9,12 @@ import { outputFromPartial } from '../responses-store.js';
 import { resolveReasoningEffort } from '../reasoning-effort.js';
 import { withContinuationNudge } from '../continuation-nudge.js';
 import { warn } from '../log.js';
+import {
+  attachReplayedReasoning,
+  normalizeReasoningMessages,
+  reasoningFromAssistantMessage,
+  reasoningItemText,
+} from './reasoning-history.ts';
 
 const SUPPORTED_TOOL_TYPES = new Set([
   'function',
@@ -18,9 +24,6 @@ const SUPPORTED_TOOL_TYPES = new Set([
   'shell',
   'apply_patch',
 ]);
-
-/** 回放历史推理时的单条上限：够表达思路，又不至于把上下文顶满。 */
-const REASONING_REPLAY_LIMIT = 2000;
 
 /**
  * 上游托管的工具（web_search / file_search / computer_use……）：客户端会无条件
@@ -384,6 +387,19 @@ function contentValue(content, phase) {
   return parts;
 }
 
+/**
+ * 空内容消息不能发给上游。
+ *
+ * DSH 等 Responses 客户端会把失败或空白回合留下的空文本助手消息继续带在
+ * 历史里；WorkBuddy 上游收到空 content 会直接 400（a message has empty
+ * content），之后整个会话每次续发都失败。这类消息本身不含任何信息，跳过
+ * 才与 OpenAI 语义一致；带图片的 parts 即使没有文字也不算空。
+ */
+function hasUsableContent(content) {
+  if (typeof content === 'string') return content.trim().length > 0;
+  return Array.isArray(content) && content.length > 0;
+}
+
 function callId(item, fallback) {
   return String(item.call_id || item.id || fallback).trim();
 }
@@ -412,6 +428,7 @@ function toolNameForHistory(item) {
 function replayHistory(input) {
   const rows = Array.isArray(input) ? input : [];
   const messages = [];
+  const reasoningEntries = [];
   const calls = new Map();
   const outputs = new Map();
   const positions = new Map();
@@ -431,9 +448,22 @@ function replayHistory(input) {
     if (!item || typeof item !== 'object') throw bad(`input[${position}] must be an object`);
     order += 1;
     const type = String(item.type || '');
-    if (type === 'message' && Array.isArray(item.content)) {
+    // 历史思考单独收集，稍后挂到对应的 assistant 消息上；绝不折进 content，
+    // 否则模型会把思考当成自己上一轮说过的正文并沿用格式（<prior_reasoning> 泄漏）。
+    if (type === 'reasoning') {
+      const text = reasoningItemText(item);
+      if (text) reasoningEntries.push({ position, text });
+      continue;
+    }
+    let itemContent = item.content;
+    if (item.role === 'assistant') {
+      const extracted = reasoningFromAssistantMessage(item);
+      itemContent = extracted.content;
+      if (extracted.pieces.length) reasoningEntries.push({ position, pieces: extracted.pieces });
+    }
+    if (type === 'message' && Array.isArray(itemContent)) {
       const callChildren = [];
-      for (const child of item.content) {
+      for (const child of itemContent) {
         if (!['function_call', 'custom_tool_call', 'local_shell_call', 'shell_call'].includes(child?.type)) continue;
         const id = callId(child, `embedded_${order}`);
         calls.set(id, callRecord(child));
@@ -441,10 +471,11 @@ function replayHistory(input) {
         callChildren.push(child);
       }
       if (callChildren.length) {
-        const content = item.content.filter((child) => !callChildren.includes(child));
+        const content = itemContent.filter((child) => !callChildren.includes(child));
         if (content.length) {
           const role = item.role === 'developer' ? 'system' : item.role;
-          messages.push({ role, content: contentValue(content, `input[${position}]`), position });
+          const value = contentValue(content, `input[${position}]`);
+          if (hasUsableContent(value)) messages.push({ role, content: value, position });
         }
         continue;
       }
@@ -452,11 +483,8 @@ function replayHistory(input) {
     if (type === 'message' || (!type && typeof item.role === 'string')) {
       const role = item.role === 'developer' ? 'system' : item.role;
       if (!['system', 'assistant', 'user'].includes(role)) throw bad(`input[${position}] role is not supported`);
-      messages.push({
-        role,
-        content: contentValue(item.content, `input[${position}]`),
-        position,
-      });
+      const value = contentValue(itemContent, `input[${position}]`);
+      if (hasUsableContent(value)) messages.push({ role, content: value, position });
       continue;
     }
     if (type === 'function_call' || type === 'custom_tool_call'
@@ -479,12 +507,6 @@ function replayHistory(input) {
       positions.set(id, position);
       continue;
     }
-    // 推理 item 不进上游 messages：上游没有 reasoning 通道，把它折成 assistant
-    // 正文会让模型把自己的思考当成「上一轮说过的话」，进而在正文里继续这个格式
-    // —— 就是曾经把 <prior_reasoning> 泄漏到用户可见输出的那条路径。
-    // 丢弃是安全默认；raw reasoning_content 若被擅自塞进正文，后果比「看不到上一轮
-    // 想过什么」严重得多。
-    if (type === 'reasoning') continue;
     if (typeof item.text === 'string') {
       messages.push({ role: 'user', content: item.text, position });
       continue;
@@ -511,8 +533,18 @@ function replayHistory(input) {
   for (const block of blocks.values()) result.push({ messages: block.messages, position: block.position });
   result.sort((a, b) => a.position - b.position);
   const flattened = [];
-  for (const block of result) flattened.push(...(block.messages || [block.message]));
-  return flattened;
+  for (const block of result) {
+    if (block.messages) {
+      for (const message of block.messages) flattened.push({ message, position: block.position });
+    } else {
+      flattened.push({ message: block.message, position: block.position });
+    }
+  }
+  attachReplayedReasoning(flattened, reasoningEntries);
+  const output = flattened.map((entry) => entry.message);
+  // 跨轮重复的历史思考只留一份，避免长会话反复累加同一段旧推理。
+  normalizeReasoningMessages(output);
+  return output;
 }
 
 export function prepareResponsesRequest(body, {

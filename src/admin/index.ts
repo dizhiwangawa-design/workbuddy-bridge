@@ -7,3 +7,4 @@
 export { adminPage } from './render.ts';
 export { adminAsset } from './routes.ts';
 export type { AdminAsset } from './routes.ts';
+export { probeDirectAccount } from './probe.ts';

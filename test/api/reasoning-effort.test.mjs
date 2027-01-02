@@ -76,6 +76,12 @@ test('Anthropic 预算分桶边界稳定', () => {
   assert.equal(budgetEffort({ type: 'enabled', budget_tokens: 16384 }), 'max');
 });
 
+test('Anthropic adaptive thinking 接受 budget_tokens 或无预算时给默认档位', () => {
+  assert.equal(budgetEffort({ type: 'adaptive' }), 'high');
+  assert.equal(budgetEffort({ type: 'adaptive', budget_tokens: 1024 }), 'low');
+  assert.equal(budgetEffort({ type: 'adaptive', budget_tokens: 32000 }), 'max');
+});
+
 test('Anthropic 空对象和未知 type 返回 400', () => {
   for (const thinking of [{}, { type: 'maybe' }]) {
     assert.throws(

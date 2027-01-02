@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createCreditsLoader } from '../../src/admin/public/scripts/credits-loader.js';
+import { createCreditsLoader } from '../../src/admin/public/scripts/credits-loader.ts';
 
 function deferred() {
   let resolve;

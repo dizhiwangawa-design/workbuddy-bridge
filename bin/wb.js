@@ -2,9 +2,10 @@
 import { parseArgs } from 'node:util';
 import process from 'node:process';
 import os from 'node:os';
+import { createInterface } from 'node:readline/promises';
 import { runStdio } from '../src/server.js';
 import { startHttpServer } from '../src/http.js';
-import { startLogin } from '../src/login.js';
+import { startLogin, startSmsLogin, sendSmsCode, verifySmsLogin } from '../src/login/index.ts';
 import { cliExists, cliCommand, quickAuthCheck } from '../src/runner.js';
 import { dispatchTask, probeAccount } from '../src/dispatch.js';
 import { poolView, updateAccount, resetCooldown, setStrategy, STRATEGIES } from '../src/pool.js';
@@ -36,7 +37,11 @@ ${C.bold('workbuddy-bridge')} ${C.dim('v' + VERSION)} — WorkBuddy MCP 子 Agen
 
 ${C.bold('用法')}
   wb login  [--account <名字>] [--site cn|intl|enterprise|ioa] [--port 7666] [--no-qr]
-      扫码登录。终端会直接打印二维码，同时起一个本地登录页方便手机打开。
+      扫码/浏览器登录。终端会直接打印二维码，同时起一个本地登录页方便手机打开；
+      官方登录页本身也支持手机号验证码登录，不需要安装 codebuddy CLI。
+
+  wb login  [--account <名字>] --phone <手机号>
+      手机号验证码登录：发送验证码后按提示在终端输入收到的验证码。
 
   wb install [--client claude,cursor,...] [--print] [--uninstall]
       把 MCP server 注册进已安装的 Agent（Claude Code / Codex / DeepSeek Harness /
@@ -127,13 +132,40 @@ ${C.bold('环境变量')}
 
 async function cmdLogin(values) {
   const account = values.account || resolveAccountName();
-  const port = values.port === undefined ? 7666 : Number(values.port);
+  const site = values.site || 'cn';
 
-  if (!cliExists()) {
-    console.error(C.red(`找不到 ${cliCommand()}。先安装：npm i -g @tencent-ai/codebuddy-code`));
-    process.exit(1);
+  if (values.phone) {
+    console.log(C.dim(`\n手机号登录… 账号=${account} 手机号=${values.phone}`));
+    const { sessionState } = await startSmsLogin();
+    const sent = await sendSmsCode(sessionState, values.phone);
+    if (sent.status === 'captcha_required') {
+      console.error(C.red('\n该手机号登录需要图形验证码，请改用二维码/浏览器登录（不带 --phone 的 wb login）。'));
+      process.exit(1);
+    }
+    if (sent.status === 'cooldown') {
+      const wait = sent.retryAfter ? `请 ${sent.retryAfter} 秒后再试。` : '请稍后再试。';
+      console.error(C.red(`\n验证码发送过于频繁，${wait}`));
+      process.exit(1);
+    }
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    let code = '';
+    try {
+      code = (await rl.question('请输入手机收到的验证码：')).trim();
+    } finally {
+      rl.close();
+    }
+    const result = await verifySmsLogin({ account, sessionState, phone: values.phone, code, site });
+    if (!result.ok) {
+      console.error(C.red(`✗ 登录未完成：${result.error || '未知错误'}`));
+      process.exit(1);
+    }
+    console.log(C.green(`✓ 登录成功，账号 "${result.account}" 已就绪`));
+    console.log(C.dim(`  凭证目录：${BRIDGE_HOME}/profiles/${result.account}`));
+    console.log(C.dim('  下一步：wb install  —— 把它注册进你的编程 Agent'));
+    process.exit(0);
   }
 
+  const port = values.port === undefined ? 7666 : Number(values.port);
   let httpSrv = null;
   if (port > 0) {
     try {
@@ -143,40 +175,14 @@ async function cmdLogin(values) {
     }
   }
 
-  console.log(C.dim(`\n正在启动 WorkBuddy 登录流程… 账号=${account} 站点=${values.site || 'cn'}`));
-  const session = await startLogin({ account, site: values.site || 'cn' });
+  console.log(C.dim(`\n正在向 WorkBuddy 申请登录链接… 账号=${account} 站点=${site}`));
+  const session = await startLogin({ account, site });
+  const early = session.snapshot();
+  const url = early.url;
 
-  // Wait for either a QR URL or a verified terminal state. An already-valid
-  // account legitimately has no URL, so treating that as failure is wrong.
-  const early = await new Promise((resolve) => {
-    const terminal = new Set(['authorized', 'already_logged_in', 'failed', 'timeout', 'cancelled']);
-    const finish = () => resolve(session.snapshot());
-    if (session.url || terminal.has(session.status)) return finish();
-    const t = setTimeout(finish, 50000);
-    session.on('update', (snap) => {
-      if (snap.url || terminal.has(snap.status)) {
-        clearTimeout(t);
-        finish();
-      }
-    });
-    session.once('done', () => {
-      clearTimeout(t);
-      finish();
-    });
-  });
-  const url = early.url || session.url;
-
-  if (!url && (early.status === 'authorized' || early.status === 'already_logged_in')) {
-    console.log(C.green(`✓ 账号 "${early.account}" 已登录，无需重复扫码`));
-    console.log(C.dim(`  凭证目录：${BRIDGE_HOME}/profiles/${early.account}`));
-    httpSrv?.close();
-    process.exit(0);
-  }
-
-  if (!url) {
-    console.error(C.red(`\n没拿到登录链接（状态：${session.status}）`));
-    if (session.error) console.error(C.dim(session.error));
-    console.error(C.dim('可以试试：在本机终端直接运行 codebuddy ，按提示手动登录后再执行 wb doctor'));
+  if (!url || early.status === 'failed') {
+    console.error(C.red(`\n没拿到登录链接（状态：${early.status}）`));
+    if (early.error) console.error(C.dim(early.error));
     httpSrv?.close();
     process.exit(1);
   }
@@ -187,7 +193,7 @@ async function cmdLogin(values) {
   console.log(C.cyan('\n链接：') + url);
   if (httpSrv) console.log(C.dim(`手机同网段可打开：http://<本机IP>:${httpSrv.port}/login`));
   console.log(C.dim(`\n二维码已保存：${session.qrPath}`));
-  console.log(C.yellow('\n等待扫码授权…（Ctrl+C 取消）\n'));
+  console.log(C.yellow('\n等待扫码或登录页授权…（Ctrl+C 取消）\n'));
 
   const spinner = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let i = 0;
@@ -201,7 +207,7 @@ async function cmdLogin(values) {
   clearInterval(timer);
   process.stdout.write('\r' + ' '.repeat(50) + '\r');
 
-  if (snap.status === 'authorized' || snap.status === 'already_logged_in') {
+  if (snap.status === 'authorized') {
     console.log(C.green(`✓ 登录成功，账号 "${snap.account}" 已就绪`));
     console.log(C.dim(`  凭证目录：${BRIDGE_HOME}/profiles/${snap.account}`));
     console.log(C.dim('  下一步：wb install  —— 把它注册进你的编程 Agent'));
@@ -211,7 +217,7 @@ async function cmdLogin(values) {
   }
 
   httpSrv?.close();
-  process.exit(snap.status === 'authorized' || snap.status === 'already_logged_in' ? 0 : 1);
+  process.exit(snap.status === 'authorized' ? 0 : 1);
 }
 
 async function cmdInstall(values) {
@@ -571,6 +577,7 @@ async function main() {
     model: { type: 'string' },
     cwd: { type: 'string' },
     site: { type: 'string' },
+    phone: { type: 'string' },
     client: { type: 'string' },
     timeout: { type: 'string' },
     strategy: { type: 'string' },

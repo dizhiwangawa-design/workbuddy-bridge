@@ -5,6 +5,11 @@ import {
   resolveReasoningEffort,
 } from '../reasoning-effort.js';
 import { withContinuationNudge } from '../continuation-nudge.js';
+import {
+  dedupeReasoningPieces,
+  normalizeReasoningMessages,
+  reasoningFromAssistantMessage,
+} from './reasoning-history.ts';
 
 function requestError(message, code = 'invalid_request') {
   return new ApiError(400, message, {
@@ -43,12 +48,25 @@ function textContent(content, messageIndex) {
 }
 
 function normalizeMessages(messages) {
-  return messages.map((message, index) => {
+  const normalized = messages.map((message, index) => {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
       throw requestError(`messages[${index}] must be an object`);
     }
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role)) {
       throw requestError(`messages[${index}].role is not supported`);
+    }
+    // 历史思考放在独立的 reasoning_content 字段里回传：网关认这个字段，
+    // 模型不会把它当成自己上一轮的正文来模仿（正文通道曾造成 <prior_reasoning> 泄漏）。
+    // thinking 形状的 content part 也要先摘出来，否则 textContent 会直接拒绝。
+    const reasoning = message.role === 'assistant'
+      ? reasoningFromAssistantMessage(message)
+      : { pieces: [], content: message.content };
+    let content = reasoning.content;
+    if (message.role === 'assistant' && Array.isArray(content) && content.length === 0) {
+      content = '';
+    }
+    if (message.role === 'assistant' && content === undefined && reasoning.pieces.length) {
+      content = '';
     }
     if (message.role === 'tool') {
       const id = String(message.tool_call_id || '').trim();
@@ -65,17 +83,21 @@ function normalizeMessages(messages) {
         throw requestError(`messages[${index}].tool_call_id references unknown tool_call: ${id}`);
       }
     }
-    const normalized = {
+    const normalizedMessage = {
       role: message.role,
-      content: textContent(message.content, index),
+      content: textContent(content, index),
     };
-    if (message.role === 'tool') normalized.tool_call_id = message.tool_call_id;
+    if (message.role === 'tool') normalizedMessage.tool_call_id = message.tool_call_id;
+    if (message.role === 'assistant' && reasoning.pieces.length) {
+      const unique = dedupeReasoningPieces(reasoning.pieces, new Set());
+      if (unique.length) normalizedMessage.reasoning_content = unique.join('\n');
+    }
     if (message.role === 'assistant' && message.tool_calls !== undefined) {
       if (!Array.isArray(message.tool_calls)) {
         throw requestError(`messages[${index}].tool_calls must be an array`);
       }
       const ids = new Set();
-      normalized.tool_calls = message.tool_calls.map((call, callIndex) => {
+      normalizedMessage.tool_calls = message.tool_calls.map((call, callIndex) => {
         const id = String(call?.id || '').trim();
         const name = String(call?.function?.name || '').trim();
         if (!id || !name) throw requestError(`messages[${index}].tool_calls[${callIndex}] requires id and name`);
@@ -93,8 +115,11 @@ function normalizeMessages(messages) {
         };
       });
     }
-    return normalized;
+    return normalizedMessage;
   });
+  // 跨轮重复的历史思考只留一份，避免长会话反复累加同一段旧推理。
+  normalizeReasoningMessages(normalized);
+  return normalized;
 }
 
 function toolDeclaration(tool, index) {

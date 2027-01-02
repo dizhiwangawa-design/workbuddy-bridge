@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { runWithTraceContext, setTraceSummary, summarizeTraceBody } from './trace-context.js';
 import {
   createApiKey,
   deleteApiKey,
@@ -122,6 +124,10 @@ function routeFor(pathname) {
 }
 
 export async function handleApiRequest({ req, res, url, deps = {} }) {
+  return runWithTraceContext(req.headers['x-wb-trace'] || randomUUID(), () => handleApiRequestInner({ req, res, url, deps }));
+}
+
+async function handleApiRequestInner({ req, res, url, deps }) {
   const pathname = url.pathname;
   const protocol = protocolFor(pathname);
   if (pathname === '/v1/responses' || pathname === '/v1/responses/') {
@@ -174,6 +180,7 @@ export async function handleApiRequest({ req, res, url, deps = {} }) {
 
     if (route.operation === 'anthropic.count_tokens') {
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       const runtime = getApiServices(deps).anthropicRuntime;
       runtime.countTokens({ res, body, config });
       return true;
@@ -181,6 +188,7 @@ export async function handleApiRequest({ req, res, url, deps = {} }) {
 
     if (route.operation === 'anthropic.messages') {
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       const runtime = getApiServices(deps).anthropicRuntime;
       await runtime.messages({ req, res, body, config, clientKey });
       return true;
@@ -191,6 +199,7 @@ export async function handleApiRequest({ req, res, url, deps = {} }) {
     const runtime = services.openaiRuntime;
     if (route.operation === 'openai.responses') {
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       await responses.create({ req, res, body, config, clientKey });
       return true;
     }
@@ -203,6 +212,7 @@ export async function handleApiRequest({ req, res, url, deps = {} }) {
     }
     if (route.operation === 'openai.chat') {
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       await runtime.chat({ req, res, body, config, clientKey });
       return true;
     }
@@ -320,6 +330,7 @@ export async function probeApiConnection({ protocol, config, runtime, now = Date
           toolProbe: true,
         }
       : { prompt: 'Reply with exactly: ok', stream: false };
+    setTraceSummary(summarizeTraceBody({ messages: [{ role: 'user', content: body.prompt }], tools: body.toolProbe ? [{ name: 'tool_roundtrip' }] : undefined, stream: false }));
     const result = await runtime.chat({ body, config });
     return connectionProbeResult(protocol, startedAt, result);
   } catch (error) {
@@ -348,6 +359,7 @@ async function probeOpenAIThroughRuntime(config) {
   });
   const res = createProbeResponse();
   try {
+    setTraceSummary(summarizeTraceBody({ model: config.defaultModel || 'deepseek-v4.1-flash', messages: [{ role: 'user', content: 'Reply with exactly: ok' }], max_tokens: 16, stream: false }));
     const result = await runtime.chatWithCancellation({
       req: createProbeRequest(),
       res,
@@ -446,6 +458,7 @@ export async function handleApiSettingsApi(req, res, url) {
         return true;
       }
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       if (!['openai', 'anthropic'].includes(body.protocol)) {
         sendJson(res, 400, { ok: false, error: 'protocol must be openai or anthropic' });
         return true;
@@ -473,6 +486,7 @@ export async function handleApiSettingsApi(req, res, url) {
         return true;
       }
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       sendJson(res, 200, { ok: true, ...createApiKey(body.name) });
       return true;
     }
@@ -483,6 +497,7 @@ export async function handleApiSettingsApi(req, res, url) {
         return true;
       }
       const body = await readBody(req);
+      setTraceSummary(summarizeTraceBody(body));
       sendJson(res, 200, { ok: true, ...resetApiKey(body.name) });
       return true;
     }

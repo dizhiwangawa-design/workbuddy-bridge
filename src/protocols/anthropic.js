@@ -1,6 +1,7 @@
 import { ApiError } from '../api-errors.js';
 import { budgetEffort } from '../reasoning-effort.js';
 import { withContinuationNudge } from '../continuation-nudge.js';
+import { normalizeReasoningMessages } from './reasoning-history.ts';
 
 function requestError(message) {
   return new ApiError(400, message, {
@@ -14,9 +15,6 @@ function textFromBlocks(blocks, context) {
   if (!Array.isArray(blocks)) throw requestError(`${context} must be a string or content block array`);
   const parts = [];
   for (const block of blocks) {
-    if (block?.cache_control !== undefined) {
-      throw requestError(`${context} cache_control is not supported`);
-    }
     if (block?.type !== 'text' || typeof block.text !== 'string') {
       throw requestError(`${context} only supports text blocks`);
     }
@@ -26,17 +24,27 @@ function textFromBlocks(blocks, context) {
 }
 
 function toolResultText(content) {
-  if (content === undefined || content === null) return '';
-  if (typeof content === 'string') return content;
+  if (content === undefined || content === null) return { text: '', images: [] };
+  if (typeof content === 'string') return { text: content, images: [] };
   if (!Array.isArray(content)) throw requestError('tool_result content must be a string or block array');
   const parts = [];
+  const images = [];
   for (const block of content) {
-    if (block?.type !== 'text' || typeof block.text !== 'string') {
-      throw requestError('tool_result only supports text content');
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      parts.push(block.text);
+    } else if (block?.type === 'image') {
+      images.push(anthropicImage(block));
+    } else if (block?.type === 'tool_reference') {
+      const name = String(block.tool_name || '').trim();
+      parts.push(`[tool_reference] ${name || JSON.stringify(block)}`);
+    } else if (block && typeof block === 'object') {
+      // 其它未知块不静默丢弃：转成可读 JSON 文本附上，避免参数不可解析时打断会话。
+      parts.push(JSON.stringify(block));
+    } else {
+      parts.push(String(block ?? ''));
     }
-    parts.push(block.text);
   }
-  return parts.join('\n');
+  return { text: parts.join('\n'), images };
 }
 
 function anthropicImage(block) {
@@ -80,16 +88,34 @@ function normalizeToolChoice(choice) {
 function normalizeMessages(messages, warnings) {
   const output = [];
   let lastAssistantTools = new Set();
+  const pendingSystems = [];
 
   for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
     const message = messages[messageIndex];
-    if (!message || !['user', 'assistant'].includes(message.role)) {
-      throw requestError(`messages[${messageIndex}].role must be user or assistant`);
+    if (!message || !['user', 'assistant', 'system'].includes(message.role)) {
+      throw requestError(`messages[${messageIndex}].role must be user, assistant or system`);
+    }
+    // Claude Code 2.1+ 的 mid-conversation-system 把环境/上下文说明放在 messages 中间的
+    // role:'system' 里；OpenAI Chat 原生支持任意位置的 system 消息，1:1 映射不丢文本。
+    // 若它插在 tool_use 与 tool_result 之间，不能清空 lastAssistantTools，否则后续
+    // tool_result 会因找不到归属工具而报错；把 system 顺延到这批 tool 结果之后再输出。
+    if (message.role === 'system') {
+      if (Array.isArray(message.content) && !message.content.length) {
+        throw requestError(`messages[${messageIndex}].content must not be empty`);
+      }
+      const content = textFromBlocks(message.content, `messages[${messageIndex}]`);
+      if (!content) throw requestError(`messages[${messageIndex}].content must not be empty`);
+      pendingSystems.push({ role: 'system', content });
+      if (lastAssistantTools.size === 0) {
+        output.push(...pendingSystems.splice(0));
+      }
+      continue;
     }
 
     if (typeof message.content === 'string') {
       output.push({ role: message.role, content: message.content });
       lastAssistantTools = new Set();
+      if (pendingSystems.length) output.push(...pendingSystems.splice(0));
       continue;
     }
     if (!Array.isArray(message.content) || !message.content.length) {
@@ -99,16 +125,21 @@ function normalizeMessages(messages, warnings) {
     if (message.role === 'assistant') {
       const texts = [];
       const toolCalls = [];
+      const thinking = [];
       const toolIds = new Set();
       for (const block of message.content) {
-        if (block?.type === 'thinking' || block?.type === 'redacted_thinking') {
-          // 历史思考块不进上游正文：折成可见文本会让模型把「自己的思考」当成
-          // 「上一轮说过的话」，进而在正文里沿用这个格式（<prior_reasoning> 泄漏）。
-          // 丢弃是安全默认。
+        if (block?.type === 'thinking') {
+          // 历史思考走 reasoning_content 字段回传，不能进正文：折成可见文本会让
+          // 模型把「自己的思考」当成「上一轮说过的话」并沿用格式（<prior_reasoning>
+          // 泄漏）。签名只是传输元数据，不当正文回放。
+          if (typeof block.thinking === 'string' && block.thinking.trim()) {
+            thinking.push(block.thinking);
+          }
           continue;
         }
-        if (block?.cache_control !== undefined) {
-          throw requestError('assistant cache_control is not supported');
+        if (block?.type === 'redacted_thinking') {
+          // 加密思考没有可读文本，上游也不产生可验证签名，只能忽略。
+          continue;
         }
         if (block?.type === 'text') {
           if (typeof block.text !== 'string') throw requestError('assistant text block is invalid');
@@ -132,32 +163,43 @@ function normalizeMessages(messages, warnings) {
           function: { name, arguments: JSON.stringify(block.input) },
         });
       }
-      if (!texts.length && !toolCalls.length) continue;
+      if (!texts.length && !toolCalls.length && !thinking.length) continue;
       const converted = {
         role: 'assistant',
         content: texts.length ? texts.join('\n') : null,
       };
+      if (thinking.length) converted.reasoning_content = thinking.join('\n');
       if (toolCalls.length) converted.tool_calls = toolCalls;
       output.push(converted);
       lastAssistantTools = toolIds;
+      if (pendingSystems.length) output.push(...pendingSystems.splice(0));
       continue;
     }
 
     const toolResults = [];
+    const toolImages = [];
+    let hasImageToolResult = false;
     const remaining = [];
     let sawNonResult = false;
     let reordered = false;
     for (const block of message.content) {
-      if (block?.cache_control !== undefined) {
-        throw requestError('user cache_control is not supported');
-      }
       if (block?.type === 'tool_result') {
         if (sawNonResult) reordered = true;
         const id = String(block.tool_use_id || '').trim();
         if (!id || !lastAssistantTools.has(id)) {
           throw requestError(`tool_result references unknown tool_use: ${id || 'missing id'}`);
         }
-        let content = toolResultText(block.content);
+        const parsed = toolResultText(block.content);
+        let content = parsed.text;
+        if (parsed.images.length) {
+          hasImageToolResult = true;
+          toolImages.push(...parsed.images);
+          // 工具引用的图片在随后的 user 消息里转发给模型，文本里留索引提示让模型知道图从哪来。
+          content = content
+            ? `${content}\n[图片见附件 user 消息，来自 tool_use ${id}]`
+            // 纯图片工具结果也要给 tool.content 留非空文本：上游拒绝空 tool.content。
+            : `[图片见附件 user 消息，来自 tool_use ${id}]`;
+        }
         if (block.is_error === true) content = `[tool_error]${content}`;
         toolResults.push({ role: 'tool', tool_call_id: id, content });
         continue;
@@ -179,6 +221,13 @@ function normalizeMessages(messages, warnings) {
       });
     }
     output.push(...toolResults);
+    if (toolImages.length) {
+      remaining.push({ type: 'text', text: '[以下是上面工具调用结果附带的图片：]' });
+      remaining.push(...toolImages);
+    }
+    if ((toolResults.length || toolImages.length) && pendingSystems.length) {
+      output.push(...pendingSystems.splice(0));
+    }
     if (remaining.length) {
       output.push({
         role: 'user',
@@ -188,24 +237,67 @@ function normalizeMessages(messages, warnings) {
       });
     }
     lastAssistantTools = new Set();
+    if (pendingSystems.length) {
+      output.push(...pendingSystems.splice(0));
+    }
   }
+  // 跨轮重复的历史思考只留一份，避免长会话反复累加同一段旧推理。
+  normalizeReasoningMessages(output);
   return output;
+}
+
+const OUTPUT_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function anthropicRequestedEffort(body) {
+  if (body.thinking === undefined) return 'none';
+  if (body.thinking?.type === 'adaptive') {
+    // adaptive 模式由 output_config.effort 表达客户端期望强度；未知实验值不抛 400，
+    // 回退到 budgetEffort 的默认档位，避免客户端把协议参数错误误报成模型不可用。
+    const raw = body.output_config?.effort;
+    const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+    if (OUTPUT_EFFORTS.has(normalized)) return normalized;
+  }
+  return budgetEffort(body.thinking);
+}
+
+// Claude Code auto 模式安全分类器的固定 system 首句（已核对 2.1.282 二进制与分类器错误转储）。
+// 只有带这句的 system 提示才视为分类器调用，普通用户对话不会包含它。
+const AUTO_MODE_CLASSIFIER_MARKER = 'You are a security monitor for autonomous AI coding agents.';
+
+function isAutoModeClassifierRequest(body) {
+  const sources = [body.system];
+  for (const message of Array.isArray(body.messages) ? body.messages : []) {
+    if (message?.role === 'system') sources.push(message.content);
+  }
+  return sources.some((source) => {
+    if (typeof source === 'string') return source.includes(AUTO_MODE_CLASSIFIER_MARKER);
+    if (Array.isArray(source)) {
+      return source.some((block) => block?.type === 'text' && typeof block.text === 'string'
+        && block.text.includes(AUTO_MODE_CLASSIFIER_MARKER));
+    }
+    return false;
+  });
 }
 
 export function normalizeAnthropicRequest(body, {
   requireMaxTokens = true,
   continuationNudge = true,
+  classifierModel = '',
 } = {}) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     throw requestError('request body must be a JSON object');
   }
-  const requestedEffort = body.thinking === undefined ? 'none' : budgetEffort(body.thinking);
-  const thinkingEnabled = body.thinking?.type === 'enabled';
+  const isClassifier = isAutoModeClassifierRequest(body);
+  const classifierTargetModel = isClassifier ? String(classifierModel || '').trim() : '';
+  // 分类器只需产出 <block>/<severity> 短标记；实测 hy4 在 low 档仍会强制思考 1500+ token（10s+），
+  // 下发 none 直接关闭思考（实测 0 思考 token、<8 个输出 token，Claude Code 解析器兼容）。
+  const requestedEffort = isClassifier ? 'none' : anthropicRequestedEffort(body);
+  // display:'omitted' 是客户端显式声明不把推理块展示给用户（Claude Code adaptive 默认形态）；
+  // 此时不能往 Anthropic SSE 发 thinking 块，否则下游 UI 会多出它没预期的事件。
+  const thinkingEnabled = body.thinking?.type === 'enabled'
+    || (body.thinking?.type === 'adaptive' && body.thinking?.display !== 'omitted');
   if (body.mcp_servers !== undefined || body.container !== undefined) {
     throw requestError('mcp_servers and container are not supported');
-  }
-  if (body.cache_control !== undefined) {
-    throw requestError('prompt caching is not supported');
   }
   if (body.top_k !== undefined) {
     throw requestError('top_k is not supported');
@@ -221,6 +313,8 @@ export function normalizeAnthropicRequest(body, {
     throw requestError('max_tokens must be a positive integer');
   }
 
+  // cache_control 只是 Anthropic 的 KV 缓存断点提示，不改变会话文本或语义（上游自行管理缓存）；
+  // 归一化只提取文本与工具参数，出站 body 天然不带它（兼容 Claude Code 安全分类器的硬编码标记）。
   const warnings = [];
   const messages = [];
   if (body.system !== undefined) {
@@ -234,9 +328,6 @@ export function normalizeAnthropicRequest(body, {
   if (body.tools !== undefined) {
     if (!Array.isArray(body.tools)) throw requestError('tools must be an array');
     for (const tool of body.tools) {
-      if (tool?.cache_control !== undefined) {
-        throw requestError('tool cache_control is not supported');
-      }
       const name = String(tool?.name || '').trim();
       if (!name) throw requestError('tool name must not be empty');
       if (toolNames.has(name)) throw requestError(`duplicate tool name: ${name}`);
@@ -262,6 +353,7 @@ export function normalizeAnthropicRequest(body, {
   }
 
   return {
+    isClassifierRequest: isClassifier,
     messages: withContinuationNudge(messages, {
       tools: tools.length,
       enabled: continuationNudge,
@@ -272,7 +364,7 @@ export function normalizeAnthropicRequest(body, {
     toolNames,
     warnings,
     maxTokens,
-    model: body.model,
+    model: classifierTargetModel || body.model,
     requestedEffort,
     thinkingEnabled,
     temperature: body.temperature,

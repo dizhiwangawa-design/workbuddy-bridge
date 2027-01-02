@@ -354,11 +354,13 @@ try {
 
 | 路径 | 职责 |
 | --- | --- |
-| `admin/routes.ts` | 静态资源路由：前缀校验、解码、路径穿越拦截、MIME |
+| `admin/routes.ts` | 静态资源路由：前缀校验、解码、路径穿越拦截、MIME；`.ts` 脚本经 `stripTypeScriptTypes` 下发，`.js ↔ .ts` 同名回退兼容 `dist` |
 | `admin/render.ts` | 读取 `index.html`，注入令牌 / 数据目录 |
-| `public/index.html` | 页面骨架（原有 `data-*` 属性全部保留） |
+| `admin/probe.ts` | `probeDirectAccount(accountName)`：账号卡「测试」直连上游探测，不启动 `codebuddy` |
+| `public/index.html` | 五视图骨架（总览 / 账号池 / API 网关 / 实时请求 / 活跃热力），保留 `data-act`、`data-api-config`、`api-responses-*-switch` 等契约 |
 | `public/styles/{base,dashboard,responsive}.css` | 设计令牌与基线 / 组件 / 断点，按序加载 |
-| `public/scripts/*.js` | 原生 ES Modules：`core`、`format`、`charts`、`statistics`、`credits-render`、`credits-loader`、`accounts`、`accounts-render`、`settings`、`endpoints`、`dialogs`、`app` |
+| `public/scripts/app.js` | 唯一 `.js` 入口：直接从 `./core.ts` 引 `$/state`，从 `./controller.ts` 引 `hooks/load/render/renderCredits/registerEvents/startCredits` |
+| `public/scripts/*.ts` | 原生 ES Modules（TS 编写）：`core`、`controller`、`format`、`charts`、`statistics`、`logs`、`heat`、`credits-render`、`credits-loader`、`accounts`、`accounts-render`、`settings`、`endpoints`、`dialogs` |
 
 比最初设想的 7 个脚本多了 `format` / `endpoints` / `accounts-render`：把纯渲染函数
 从 DOM 模块里分出来，Node 单测可以直接 `import`，不必再用 vm 从 HTML 里抠字符串。
@@ -369,13 +371,25 @@ try {
   `\u003c`，避免值里出现 `</script>` 提前闭合）；`?token=` 仍会被 `replaceState` 抹掉。
 - `/admin/assets/*` 不要求管理令牌（资源不含秘密），页面本身仍然要令牌。
 - 路径穿越（含 `%2e%2e`）在 decode 后拒绝，再用 resolve 前缀做二次校验。
-- 首屏仍是零外部依赖、无构建步骤；断网也能打开。
+- **脚本图契约由 `turn-architecture` 强制**：测试扫描 `public/scripts` 下全部 `.ts` / `.js`（排除 `.d.ts`），从 `app.js` 出发核对依赖图无孤儿文件，并用 AST 核对每个非 `type` 的具名导入都在目标模块真实导出（`app.js` 的 `$`/`state` 只能来自 `core.ts`）。
+- **源码与 `dist` 双形态同源**：源码直跑时浏览器请求 `/admin/assets/scripts/core.ts` 拿到剥类型后的 JS；`npm run build` 由 `tsc` 把 `public/scripts/*.ts` 编译成 `dist/.../*.js`（`rewriteRelativeImportExtensions` 改写内部 `./x.ts` → `./x.js`）。`adminAsset` 在请求扩展名找不到文件时回退同名另一扩展名（`app.js` 里的 `./core.ts` 在 `dist` 自动命中编译后的 `core.js`）。
+- **接口与数据语义**：
+  - `/api/stats` 额外返回 `hourlyCalls24h`（近 24 个自然小时桶的真实调用数，不受 `events` 60 条展示上限影响）与 `recentAttempts`（160 条原始尝试明细，供 Trace 抽屉聚合同一 `traceId` 下的换号/重试链）；`events[]` / `recentAttempts[]` 携带原始 `ttftMs` / `decodeMs`（未采样为 0）、`traceId`、`attempt` 和 `summary`（由 `src/trace-context.js` 通过 AsyncLocalStorage 在入站请求链路自动采集，只记录消息条数、角色分布、工具名/数量、提示词字符数等**结构计数**，绝不保存消息正文或工具入参值），前端日志「解码速度」只认 `tout / (decodeMs / 1000)`，无采样显示 `—`，不以端到端 `ms` 冒充。
+  - `/api/stats` 的 `creditUsage` 同时驱动 KPI「总积分」卡的本区间消耗/重置/刷新行、`#main-chart` 的 `积分` 指标（`data-metric="credit"`，按 `creditUsage.granularity` 格式化时间轴）与账号卡 `.acc-card` 的区间消耗；积分轮询完成、签到成功（穿透 30s TTL 走 `/api/credits?refresh=1`）后都会重读当前区间的 `/api/stats`，并用 `statsSeq` 单调序列号丢弃迟到响应。
+  - API 网关视图把「生效开关」（`master && proto`）与配置表单的 `[data-api-config]` 滑块解耦：配置区统一使用 `<button role="switch" aria-checked>` 滑块（不再有 checkbox），拨动即单项 PATCH 立即生效，总开关关闭不会改写 `anthropic` / `openai` 等子配置的值；「保存配置」按钮负责上游地址与超时文本参数（同时兼容读取滑块 `aria-checked`）。「测试 OpenAI / Anthropic」渲染结构化探测卡（成功展示耗时/命中账号/返回码，失败展示错误码与可操作的排查提示）；探测端点 HTTP 200 返回 `ok:false` 属于业务结果，前端不能用把 `j.ok===false` 抛错的通用 `api()` 封装去读它。
+  - `logs.ts` 的「暂停实时」（`state.logPaused`）保留暂停瞬间的 `logFrozen` 快照并阻断表格重绘；用户主动搜索、改筛选或恢复实时时强制重绘。
+- 首屏仍是零外部依赖；浏览器加载的脚本无运行时构建依赖（类型在服务端下发前剥除）。
 
 验证：
 
-- `admin-api` 10 项（含新增的令牌注入、静态资源、穿越拦截）。
-- 浏览器实测：页面渲染、KPI / 图表 / 号池 / API 四块、添加账号弹窗、区间切换均正常，
-  console 无报错。
+- `admin-api`、`admin-console-contract`（在 VM 中真实链接并执行 `app.js` + 全部 `.ts` 模块图，
+  核对 token 抹除、creditUsage KPI/卡片、网关解耦、解码速度、`logPaused` 冻结与 `statsSeq` 防乱序）、
+  `pool-probe-direct`、`turn-architecture` 脚本图护栏。
+- 账号直连探测（`admin/probe.ts` 的 `probeDirectAccount`）：管理页 `/api/pool/:name/action`
+  的 `{ action: 'test' }` 不再调用 `dispatch.js`（会启动 `codebuddy` CLI），而是先 `readAccountCredentials`
+  预检（无凭证直接返回 `code: 'AUTH_REQUIRED'`，上游零调用），再向 `createOpenAIRuntime` 注入只绑定目标账号的
+  `acquire`（含 `forAccount`，重试也只锁定同一账号、绝不换号），经 `upstream-client` 直连上游
+  `POST /v2/chat/completions`（SSE 流），返回 `{ ok, account, durationMs, code, error?, direct: true }`。
 - `npm run test:package`：真实 `npm pack` 后解包到临时 `node_modules` 并启动 CLI；
   admin 静态资源由 build 复制到 `dist/src/admin/public`。
 
@@ -421,6 +435,7 @@ try {
 | `credits/client.ts` | 纯 HTTP：请求头、超时、包码表与三类官方接口 |
 | `credits/result.ts` | 纯函数：响应归一化、包去重、有限积分与不限量聚合 |
 | `credits/service.ts` | 编排：账号遍历、有界并发、401 刷新重试一次、缓存与可选停用 |
+| `credits/history.ts` | 纯函数：积分历史归一化、余额差值聚合、区间报告 |
 | `credits/types.ts` | 跨模块共享的类型，不放 I/O |
 | `credits/index.ts` | 唯一公开边界 |
 
@@ -429,7 +444,8 @@ try {
 1. **初始化值**：服务启动时 `cache` / `inflight` 为空，没有跨进程或落盘初始值。
 2. **更新时机**：仅当某个账号的真实上游查询成功或失败结算时写入 `cache`；`force`
    跳过已有条目并重新查询，管理页 30 秒轮询显式带 `refresh=1`，避免服务端 TTL
-   把页面刷新合并成 60 秒一次。同账号 in-flight Promise 复用，避免同轮叠加。
+   把页面刷新合并成 60 秒一次。普通同账号 in-flight Promise 复用，强制刷新可以发出
+   新查询；缓存按查询发起代际只允许最新结果回写，避免旧请求晚到覆盖新余额。
 3. **过期/清理**：默认 TTL 30 秒（`DEFAULT_CACHE_TTL_MS`），过期后下一次查询重取；
    显式 `invalidateAccountCredits` / `invalidateAllCredits` 可立即清空；账号数量或
    进程生命周期变化不会让旧条目无限增长到服务之外。
@@ -443,10 +459,106 @@ try {
 只有成功、个人、非不限量且余额严格为 `0` 时才调用 `disableAccount`，其同步异常或
 异步 rejection 都不改变查询结果。管理页不提供该开关。
 
-管理页的 `credits-render.js` / `credits-loader.js` 是纯函数模块：loader 固定每 30 秒
+管理页的 `credits-render.ts` / `credits-loader.ts` 是纯函数模块：loader 固定每 30 秒
 轮询 `/api/credits`，手动刷新使用 `/api/credits?refresh=1`，页面隐藏、弹窗打开或
 图表 hover 时暂停，单 in-flight 防止重叠，并以代际号丢弃过期响应。积分请求失败只
 影响积分区，不阻塞号池、统计或 API 配置加载。
+
+**积分历史的持久化口径（`credits/history.ts` + `pool.series.creditHistory`）：**
+
+1. **初始化值**：旧 `pool.json` 没有该字段时按空历史启动；历史不是缓存，也不影响调度。
+2. **更新时机**：每次完整积分刷新完成后，仅对成功且可量化的有限账号写快照。相邻成功
+   快照的“周期已用量”差值记为 `consumed`；首次快照只建立基线。失败、未知、不限量、
+   缓存命中和迟到的旧查询都不写历史。账号余额回补或周期归零记 `reset`，不记负数。
+3. **过期/清理**：小时桶保留 16 天、天桶保留 400 天，与 token 时间桶一致；同一时间戳
+   重放幂等，不重复累计。
+4. **恢复语义**：`last` 保存每个账号最后一份成功状态，重启后用它承接下一次差值；
+   `/api/stats` 的 `creditUsage` 按当前 range 返回总消耗、重置、完整刷新覆盖率及分账号
+  报告，前端不二次累计。全局消耗只累加各账号各自的消耗，一个账号周期刷新不会抹掉
+  同批其他账号的真实用量。
+
+## 5.7 已落地：`src/login/`（网页登录域）
+
+登录是独立域，**不再驱动 `codebuddy` CLI，也不使用伪终端**。旧实现在登录期间
+反复拉起 `codebuddy -p` 探测登录态（`verifyByProbe`）；CLI 每次启动都会立刻触发
+`AuthRefresh`，而 WorkBuddy 的 refresh token 是一次性轮换的，CLI 与桥上持有
+同一对 token 时后刷新的一方会被上游判成重放，整条令牌链以 12153 吊销。
+新实现只调用官方登录接口，一个登录会话内不存在第二个刷新方。
+
+| 文件 | 职责 |
+| --- | --- |
+| `login/client.ts` | 纯 HTTP：端点、请求头、超时/取消合并、错误归一化；plugin handoff 与手机验证码接口 |
+| `login/credentials.ts` | 解析 token / 账号资料并写入账号隔离目录，同时通知号池 `lastLoginAt` 与状态 |
+| `login/session.ts` | 扫码会话状态机、轮询、取消、注册表与完成后的保留期 |
+| `login/sms.ts` | 手机验证码编排：发码、校验、必要时的绑定确认、换 token |
+| `login/types.ts` | 共享类型，不做 I/O |
+| `login/index.ts` | 唯一公开边界，CLI / MCP / 管理页 REST / 登录页只经它取用 |
+
+**两条登录路径，共用同一份凭证落盘逻辑：**
+
+1. **plugin handoff（扫码 / 浏览器官方登录页）**：
+   `POST /v2/plugin/auth/state?platform=workbuddy` 申请 `authUrl`，之后轮询
+   `GET /v2/plugin/auth/token?state=…`（`code=11217` 表示仍在等待）。官方登录页
+   同时支持微信扫码与手机号验证码，所以“扫码”与“短信”并不需要两套浏览器入口。
+   插件基址读取 `apiCompat.upstreamBaseUrl`（默认 `https://copilot.tencent.com`），
+   与聊天上游同源同校验。
+2. **手机验证码直连**：`/auth-v2/realms/copilot/signin/phone/*`（start / sms /
+   verify / confirm）加 `/finalize` 换 token。基址读取
+   `apiCompat.loginBaseUrl`，未设时回退 `checkinBaseUrl`，再回退
+   `https://www.workbuddy.cn`，与聊天/签到共用 `assertUpstreamHost` 主机校验。
+   上游返回 `confirm_bind` 时自动确认绑定；`oneid_required` 明确提示改用二维码/
+   浏览器登录，不静默失败。
+
+**管理页 SMS REST 与 handoff 入口：**
+
+- 管理页「添加账号 / 手机号验证码登录」弹窗提供两条入口：handoff 扫码（复用
+  `/api/pool/:name/action { action: 'login' }` 与 `/api/status/:sid`，弹窗内嵌官方登录二维码与
+  链接，失败/超时时把后端脱敏后的 `session.error` 常驻显示在弹窗错误区并提供「重新发起登录」）
+  与手机号验证码（走下方 REST）。
+- `/api/login/sms/start`（POST）、`/api/login/sms/send`（POST，`{ sessionState, phone }`）、
+  `/api/login/sms/verify`（POST，`{ account?, sessionState, phone, code }`）只从 `login/index.ts`
+  取 `startSmsLogin` / `sendSmsCode` / `verifySmsLogin`，与 CLI `wb login --phone` 共用同一份编排。
+  三个接口都要求管理令牌（`admin.allows`），只允许 POST，请求体上限 16 KiB，缺 `sessionState` /
+  `phone` / `code` 返回 400；上游非 2xx 的 `status`（4xx/5xx）透传给管理页并携带脱敏后的 `error`。
+  `send` 原样返回 `{ status: 'ok' | 'cooldown' | 'captcha_required', retryAfter, captchaAppId }`；
+  `verify` 返回 `{ ok, account?, error? }`，成功后后台触发一次 `refreshCredits({ force: true })`，
+  响应体不回显 access/refresh token（凭证只由 `login/credentials.ts` 以 0600 写入账号隔离目录）。
+
+**会话状态四要素（`session.ts`）：**
+
+1. **初始化值**：新会话为 `starting`，`state` / `url` / `qrPath` / `error` 为空；
+   没有跨进程或落盘的会话初值。
+2. **更新时机**：`startHandoff` 成功写入 `state`/`url` 并进入 `waiting_scan`；
+   轮询拿到 token 后写入凭证并进入 `authorized`；4xx 或超时不可重试错误进入
+   `failed`；截止时间到了进入 `timeout`；显式取消进入 `cancelled`。
+3. **过期/清理**：终态立即清掉轮询与截止定时器；完成后的会话在注册表里保留
+   30 分钟供 MCP / 页面查询，随后删除。二维码文件留在 `BRIDGE_HOME/login/`。
+4. **恢复语义**：会话表只在进程内存里，重启后丢失，未完成的登录需要重新发起；
+   凭证本身已落盘到账号隔离目录，重启后按账号文件恢复，登录状态不单独持久化。
+
+**结果里没有 token。** 快照只带账号、状态、链接与脱敏错误；上游错误只取
+`msg` / `message` / `error_description` 等约定字段并截断，避免把响应体里的令牌
+回显进日志、MCP 输出或管理页。凭证写入走 `paths.writeJson`（0600），目录与结构
+保持既有账号隔离布局，`wb export` / `wb import` 与上游 token 刷新无需改动。
+
+## 5.8 分类器请求与安全审核模型（`apiCompat`）
+
+Claude Code auto 模式会额外发一条「安全审核」请求（system 文本含
+`AUTO_MODE_CLASSIFIER_MARKER`，并带 `cache_control` 与 `thinking: { type: "adaptive" }`），
+它只应产出 `<block>` / `<severity>` 结论，不需要推理，也不应抢占主对话模型的额度。
+两个配置字段放在 `apiCompat` 中，均为字符串、默认 `''`，允许清空：
+
+| 字段 | 空值语义 | 非空语义 |
+| --- | --- | --- |
+| `classifierModel` | 跟随客户端请求模型 | 仅对分类器请求改写出站 `normalized.model` / `requestBody.model` |
+| `classifierFallbackModel` | 不切兜底，走常规换号重试 | 分类器主模型 429 `RATE_LIMITED` 或冷却拿不到号时切此模型重试 |
+
+识别与改写集中在 `src/protocols/anthropic.js`（`isAutoModeClassifierRequest`）与
+`src/api-runtime.js`（`normalizeBody` 传 `classifierModel`、`switchClassifierModel`）：
+分类器请求固定 `requestedEffort = 'none'` 关闭思考，普通对话请求一律不改写；
+开启兜底时分类器尝试上限为 `maxAttempts + 4`，切换时清空 `tried` 以允许跨号重派。
+管理页在「API 网关 → Claude Code 安全审核」面板独立编辑并 PATCH 这两个字段，
+输入草稿由 `dataset.dirty` 保护不被 5 秒轮询覆盖，右侧实时渲染生效链路预览。
 
 ## 6. 渐进式路线
 
@@ -462,6 +574,9 @@ try {
 | 7 | `tool-calls.js`、`responses-store.js` 收口 | 计划 | `dsml`、`sdk-roundtrip` |
 | 8 | 发布形态：`tsc` 产出 `dist/`，包内无 `.ts`，`prepack` / `prepublishOnly` 串起构建 | ✅ 本次 | `npm run build`、`npm run test:package` |
 | 9 | 新增 `src/checkin/` 域（CLI / MCP / 管理页三入口） | ✅ 本次 | `checkin`、`turn-architecture` |
+| 10 | 新增 `src/credits/` 域（官方积分、历史与看板） | ✅ 已完成 | `credits-*`、`turn-architecture` |
+| 11 | 登录域改为官方 plugin handoff + 手机验证码（去 CLI / PTY） | ✅ 本次 | `login`、`turn-architecture` |
+| 12 | 管理页前端 `.ts` 化与新控制台落地、直连探测、SMS REST | ✅ 本次 | `turn-architecture`、`admin-console-contract`、`login-sms-api`、`pool-probe-direct` |
 
 迁移规则：一次只切一个模块；先补用例再动代码；纯搬运与行为变更不同批提交。
 每个阶段结束后 `npm run typecheck`、`npm test` 必须全绿；发布形态相关改动再加
@@ -528,7 +643,7 @@ ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING
 
 ```bash
 npm run typecheck          # 类型检查（src/**/*.ts）
-node test/run.mjs          # 单元与 CLI 行为（73 项）
+node test/run.mjs          # 单元与 CLI 行为（63 项）
 node test/api/run.mjs      # 协议与运行时（全量 API 用例）
 npm run build              # 产出 dist/（发布形态）
 npm run test:package       # 真实 npm pack → 解包到临时 node_modules → 启动 CLI

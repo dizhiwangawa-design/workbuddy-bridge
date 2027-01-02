@@ -42,6 +42,12 @@ test('API 兼容默认开启 Anthropic，并保留 OpenAI 关闭', async () => {
   // 0 是合法值（"不排队，立刻 503"），默认值必须大于 0。
   assert.equal(config.queueWaitMs, 5000);
   assert.equal(config.totalTimeoutMs, 600000);
+  assert.equal(config.classifierModel, '');
+
+  settings.updateApiSettings({ classifierModel: '  glm-5.3-flash ' });
+  assert.equal(settings.getApiSettings().classifierModel, 'glm-5.3-flash');
+  settings.updateApiSettings({ classifierModel: '' });
+  assert.equal(settings.getApiSettings().classifierModel, '');
 
   await withServer(async (baseUrl) => {
     const openai = await fetch(`${baseUrl}/v1/models`);

@@ -263,6 +263,9 @@ export function emptySeries() {
     days: {},
     events: [],
     continuation: emptyContinuation(),
+    // 积分查询是低频率的余额快照，不混进 token 的 hours/days 桶。
+    // 只有成功、可量化的官方面值变化才会成为 consumed；失败/周期补齐见 credits/history.ts。
+    creditHistory: { version: 1, lastAt: 0, last: {}, hours: {}, days: {} },
   };
 }
 
@@ -312,6 +315,10 @@ export function normalizeSeries(raw) {
     // 走 normalizeContinuation 而不是对象展开：旧快照里的未知键与超范围原因
     // 都要在重载时收敛掉，否则一份旧文件能把自由文本带进聚合面。
     continuation: normalizeContinuation(raw.continuation),
+    // 旧 pool.json 没有积分历史；数组是早期占位，全部收敛为空桶。
+    creditHistory: raw.creditHistory && typeof raw.creditHistory === 'object' && !Array.isArray(raw.creditHistory)
+      ? raw.creditHistory
+      : { version: 1, lastAt: 0, last: {}, hours: {}, days: {} },
     seq: Number(raw.seq || 0) || 0,
   };
 }
@@ -373,9 +380,17 @@ export function recordSample(pool, sample, now = Date.now()) {
     tout: one.tout,
     cacheRead: one.cacheRead,
     ms: one.ms,
+    // 单请求保留首字与解码窗口：日志「解码速度」只能除以 decodeMs，
+    // 未采样记 0（前端显示 —），绝不拿端到端 ms 冒充解码速度。
+    ttftMs: sample.ttftMs > 0 ? Math.round(Number(sample.ttftMs)) : 0,
+    decodeMs: one.decodeMs,
     apiProtocol,
     clientKeyId,
     clientKeyName,
+    // 追踪字段：traceId 串起一次客户端请求的多次租约尝试（换号/工具续跑），summary 只含结构计数不含正文。
+    traceId: sample.traceId ? String(sample.traceId).slice(0, 64) : '',
+    attempt: Number(sample.attempt) > 0 ? Number(sample.attempt) : 1,
+    summary: sample.summary && typeof sample.summary === 'object' ? sample.summary : null,
   });
   if (s.events.length > MAX_EVENTS) s.events.length = MAX_EVENTS;
 
@@ -588,6 +603,24 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
 
   const rangeEvents = (pool.series?.events || []).filter((e) => e.at >= from && e.at <= win.to);
   const events = rangeEvents.slice(0, 60);
+  // 追踪抽屉用的原始尝试明细（最多 160 条，含同一 traceId 的换号/续跑各轮），不改动 events 的 60 条契约。
+  const recentAttempts = rangeEvents.slice(0, MAX_EVENTS);
+  // 按账号聚合当前区间请求指标：卡片「区间请求/成功率/缓存命中」直接读这里，和顶部区间统计同口径。
+  const byAccount = Object.create(null);
+  for (const e of rangeEvents) {
+    if (!e.account) continue;
+    const b = byAccount[e.account] || (byAccount[e.account] = emptyBucket());
+    addBucket(b, e);
+  }
+  const accountMetrics = Object.fromEntries(Object.entries(byAccount).map(([name, b]) => [name, summarizeMetrics(b)]));
+  // 近 24 小时按自然小时槽位统计调用次数（供热力页「24 小时调用节律」使用，
+  // 不依赖只有 60 条的展示用 events 列表）。
+  const hourlyCalls24h = new Array(24).fill(0);
+  const hourStart = startOfHour(now);
+  for (let i = 0; i < 24; i++) {
+    const bucket = pool.series?.hours?.[hourKey(hourStart - (23 - i) * HOUR_MS)];
+    if (bucket) hourlyCalls24h[i] = bucket.req || 0; // i=0 最早（23 小时前），i=23 当前小时
+  }
   const accounts = new Set(rangeEvents.map((e) => e.account).filter(Boolean));
 
   return {
@@ -626,6 +659,9 @@ export function buildStats(pool, range = 'today', { now = Date.now() } = {}) {
       decodeThroughput: p.decodeMs ? p.decodeTokens / (p.decodeMs / 1000) : null,
     })),
     events,
+    recentAttempts,
+    byAccount: accountMetrics,
+    hourlyCalls24h,
     // 累计值，不随 range 变化；面板据此显示「截停 → 已续跑 → 救回」，
     // 以及发布闸门的「候选 → 扣留 → 预留 → 写出」。
     continuation: normalizeContinuation(pool.series?.continuation),

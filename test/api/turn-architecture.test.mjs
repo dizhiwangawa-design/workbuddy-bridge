@@ -93,6 +93,8 @@ const domains = [
   { name: 'responses', dir: path.join(srcDir, 'responses') },
   { name: 'accounts', dir: path.join(srcDir, 'accounts') },
   { name: 'admin', dir: path.join(srcDir, 'admin') },
+  // login 是登录能力域：CLI / MCP / REST 都只从 login/index.ts 取用。
+  { name: 'login', dir: path.join(srcDir, 'login') },
   // checkin 是新增域：CLI / MCP / 管理页三处入口都只经它取用，
   // 一旦有人深引内部文件，下次拆 client/result/service 就要改调用点。
   // checkin / credits 在各自 index.ts 已经建立唯一公开边界；这里不把尚未提交的
@@ -161,6 +163,7 @@ test('顶层运行时只从 responses/index.ts 取用', () => {
 
 const accountsDir = path.join(root, 'src', 'accounts');
 const accountsFiles = fs.readdirSync(accountsDir).filter((name) => name.endsWith('.ts'));
+const loginDir = path.join(srcDir, 'login');
 
 test('accounts 模块不反向依赖 src/pool.js 兼容层', () => {
   assert.ok(accountsFiles.length >= 6, 'accounts 至少应有 6 个模块，实际：' + accountsFiles.length);
@@ -184,6 +187,20 @@ test('src/pool.js 只剩兼容再导出', () => {
   assert.ok(code.length <= 2, 'pool.js 不应再有实现，实际代码行：' + code.join(' | '));
 });
 
+test('login 域不再驱动 codebuddy CLI / PTY', () => {
+  const loginFiles = fs.readdirSync(loginDir).filter((name) => name.endsWith('.ts'));
+  assert.ok(loginFiles.length >= 4, 'login 至少应有 4 个模块，实际：' + loginFiles.length);
+  for (const name of loginFiles) {
+    for (const spec of importsOf(path.join(loginDir, name))) {
+      // 登录凭证必须来自官方网页接口；重启 CLI 探测会触发它自己的即时刷新，
+      // 与轮换型 refresh token 冲突并吊销令牌链（12153）。
+      assert.ok(!/(?:^|\/)(?:pty\.js|runner\.js|ansi\.js)$/.test(spec),
+        `${name} 不应再依赖 CLI/PTY：${spec}`);
+      assert.ok(!spec.includes('node:child_process'), `${name} 不应启动子进程：${spec}`);
+    }
+  }
+});
+
 const adminDir = path.join(root, 'src', 'admin');
 
 test('管理页静态资源清单与页面引用一致，且脚本图完整', () => {
@@ -196,17 +213,149 @@ test('管理页静态资源清单与页面引用一致，且脚本图完整', ()
   const modules = [...html.matchAll(/<script type="module" src="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(modules, ['/admin/assets/scripts/app.js'], '入口脚本必须唯一且是 ES module');
 
-  // 前端脚本也是 ES module：用同一套 AST 抽取，顺带覆盖 `export … from` 与双引号。
+  // 前端脚本以 .ts 为主、入口为 .js：两者都必须进脚本图检查。
   const scriptDir = path.join(adminDir, 'public', 'scripts');
-  for (const name of fs.readdirSync(scriptDir).filter((file) => file.endsWith('.js'))) {
-    const file = path.join(scriptDir, name);
+  const scriptFiles = fs.readdirSync(scriptDir)
+    .filter((file) => (file.endsWith('.js') || file.endsWith('.ts')) && !file.endsWith('.d.ts'))
+    .map((file) => path.join(scriptDir, file));
+  assert.ok(scriptFiles.length >= 5, '管理页脚本模块数量异常，实际：' + scriptFiles.length);
+  for (const file of scriptFiles) {
+    const name = path.basename(file);
     for (const ref of moduleRefs(file)) {
       if (!ref.spec.startsWith('.')) continue;
       const target = resolveSpecifier(file, ref.spec);
-      assert.ok(target && target.startsWith(scriptDir + path.sep),
+      assert.ok(target && target.startsWith(scriptDir + path.sep) && !target.endsWith('.d.ts'),
         `${name}:${ref.line} 引用了不存在的模块：${ref.spec}`);
     }
   }
+});
+
+/**
+ * 具名导入与导出核对：浏览器实例化 ES Module 图时，只要有一个 import { X } 在
+ * 目标模块里不存在，整张图（含顶层副作用）都不会执行——曾因为 app.js 从
+ * controller.ts 引入未导出的 $/state 导致整页白屏，而 typecheck 只查 .ts、
+ * 旧脚本图只查 .js 路径存在，完全没拦住。
+ */
+function runtimeExportsOf(file, seen = new Set()) {
+  if (seen.has(file)) return new Set();
+  seen.add(file);
+  const { sourceFile } = parseSource(file);
+  const names = new Set();
+  const isTypeOnlyModifier = (mods) => (mods || []).some((m) => m.kind === ts.SyntaxKind.TypeKeyword);
+
+  if (ts.isSourceFile(sourceFile)) {
+    for (const stmt of sourceFile.statements) {
+      if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) continue;
+      if (ts.isImportDeclaration(stmt)) {
+        // 剥类型后仍保留的普通 import 也可被再导出（少见但语法允许），不进导出表。
+        continue;
+      }
+      if (ts.isExportAssignment(stmt)) {
+        names.add('default');
+        continue;
+      }
+      if (ts.isExportDeclaration(stmt)) {
+        if (stmt.isTypeOnly) continue;
+        if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            if (el.isTypeOnly) continue;
+            names.add(el.name.text);
+          }
+        } else if (!stmt.exportClause && stmt.moduleSpecifier && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+          const target = resolveSpecifier(file, stmt.moduleSpecifier.text);
+          if (target) for (const n of runtimeExportsOf(target, seen)) if (n !== 'default') names.add(n);
+        }
+        continue;
+      }
+      const exported = ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (!exported) continue;
+      if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
+        if (stmt.name) names.add(stmt.name.text);
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) names.add(decl.name.text);
+        }
+      }
+    }
+  }
+  return names;
+}
+
+/** 提取剥类型后浏览器真正会执行的 import bindings（忽略 import type 与内联 type 修饰符）。 */
+function runtimeImportBindings(file) {
+  const { sourceFile } = parseSource(file);
+  const bindings = [];
+  for (const stmt of sourceFile.statements) {
+    if (!ts.isImportDeclaration(stmt) || !stmt.moduleSpecifier || !ts.isStringLiteralLike(stmt.moduleSpecifier)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    if (!spec.startsWith('.')) continue; // 前端零外部依赖，不引裸模块
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly) continue;
+    const names = [];
+    if (clause.name) names.push('default');
+    if (clause.namedBindings) {
+      if (ts.isNamedImports(clause.namedBindings)) {
+        for (const el of clause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          names.push((el.propertyName || el.name).text);
+        }
+      } else if (ts.isNamespaceImport(clause.namedBindings)) {
+        names.push('*');
+      }
+    }
+    bindings.push({ spec, names });
+  }
+  return bindings;
+}
+
+test('管理页脚本图覆盖 .ts/.js，且所有具名导入在目标模块真实导出', () => {
+  const scriptDir = path.join(adminDir, 'public', 'scripts');
+  const entry = path.join(scriptDir, 'app.js');
+  assert.ok(fs.existsSync(entry), '入口 app.js 必须存在');
+
+  // 1) 从 app.js 出发 BFS 遍历真实依赖图（含 .ts 模块）。
+  const visited = new Set();
+  const queue = [entry];
+  while (queue.length) {
+    const current = queue.shift();
+    if (visited.has(current)) continue;
+    visited.add(current);
+    for (const ref of moduleRefs(current)) {
+      if (!ref.spec.startsWith('.')) continue;
+      const target = resolveSpecifier(current, ref.spec);
+      assert.ok(target && target.startsWith(scriptDir + path.sep),
+        `${path.basename(current)} 引用了脚本目录外的模块：${ref.spec}`);
+      if (!visited.has(target)) queue.push(target);
+    }
+  }
+
+  // 2) 目录下每个 .ts/.js 都必须在入口依赖图里（不留死文件），并逐个核对具名导入。
+  const scriptFiles = fs.readdirSync(scriptDir)
+    .filter((file) => (file.endsWith('.js') || file.endsWith('.ts')) && !file.endsWith('.d.ts'))
+    .map((file) => path.join(scriptDir, file));
+  const unreachable = scriptFiles.filter((f) => !visited.has(f)).map((f) => path.basename(f));
+  assert.deepEqual(unreachable, [], '存在未被入口 app.js 引用的孤儿脚本模块：' + unreachable.join(', '));
+
+  const missing = [];
+  for (const file of visited) {
+    for (const binding of runtimeImportBindings(file)) {
+      const target = resolveSpecifier(file, binding.spec);
+      assert.ok(target, `${path.basename(file)} 的依赖无法解析：${binding.spec}`);
+      const exported = runtimeExportsOf(target);
+      for (const name of binding.names) {
+        if (name !== '*' && !exported.has(name)) {
+          missing.push(`${path.basename(file)} 从 ${binding.spec} 导入了未导出的 "${name}"`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, [], '发现浏览器会直接实例化失败的具名导入：\n' + missing.join('\n'));
+
+  // 3) 护栏自检：上面用到的导出提取确实能认出 controller/core 的关键导出。
+  assert.ok(runtimeExportsOf(entry).size === 0, 'app.js 作为纯入口不应再导出内部状态');
+  assert.ok(runtimeExportsOf(path.join(scriptDir, 'core.ts')).has('$'));
+  assert.ok(runtimeExportsOf(path.join(scriptDir, 'core.ts')).has('state'));
+  assert.ok(!runtimeExportsOf(path.join(scriptDir, 'controller.ts')).has('$'), '本用例的假设需保持真实：$ 由 core.ts 导出');
 });
 
 test('src/admin.js 只是兼容再导出', () => {
@@ -253,9 +402,9 @@ test('域模块只能从各自 index.ts 被外部引用（扫 src 下全部 .ts/
  * 类型导入也算边：`import type` 运行时被擦除，但类型层的互引同样把两个模块
  * 绑成一个不可分割的整体，拆分的成本一样存在。
  */
-test('turn/responses/accounts/checkin/credits 域内相对引用无环', () => {
+test('turn/responses/accounts/checkin/credits/login 域内相对引用无环', () => {
   const reports = [];
-  for (const name of ['turn', 'responses', 'accounts', 'checkin', 'credits']) {
+  for (const name of ['turn', 'responses', 'accounts', 'checkin', 'credits', 'login']) {
     const dir = path.join(srcDir, name);
     const inScope = sourceFiles.filter((file) => file.startsWith(dir + path.sep));
     const edges = new Map();

@@ -1,256 +1,640 @@
 <!doctype html>
-<html lang="zh-CN"><head>
+<html lang="zh-CN" data-theme="dark">
+<head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-<link rel="icon" href="data:,"/>
-<title>WorkBuddy 数据看板</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230D1017'/%3E%3Cpath d='M7 22L12.5 10L16 17.5L19.5 10L25 22' stroke='%234F7CFF' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='25' cy='10' r='2.5' fill='%2322C58B'/%3E%3C/svg%3E"/>
+<title>WorkBuddy Console — 数据看板</title>
 <link rel="stylesheet" href="/admin/assets/styles/base.css"/>
 <link rel="stylesheet" href="/admin/assets/styles/dashboard.css"/>
 <link rel="stylesheet" href="/admin/assets/styles/responsive.css"/>
 </head>
 <body>
-<div class="wrap">
-  <header>
+<div class="app">
+  <!-- ======================== LEFT NAVIGATION RAIL ======================== -->
+  <aside class="sidebar" id="sidebar">
     <div class="brand">
-      <div class="logo">W</div>
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+          <path d="M3.5 17.5L8.2 7L12 14L15.8 7L20.5 17.5" stroke="var(--accent)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="20" cy="6.5" r="2.2" fill="var(--ok)"/>
+        </svg>
+      </div>
       <div>
-        <h1>数据看板</h1>
-        <div class="sub" id="head-sub">正在加载…</div>
+        <div class="brand-name">WorkBuddy <span class="brand-ver">v0.4</span></div>
+        <div class="brand-meta"><span class="live-dot pulse" id="rail-dot"></span><span id="brand-origin">Bridge Console</span></div>
       </div>
     </div>
-    <div class="grow"></div>
-    <div class="head-right">
-      <div class="seg" id="ranges">
-        <button data-range="today" class="on">今日</button>
-        <button data-range="3d">近 3 日</button>
-        <button data-range="week">本周</button>
-        <button data-range="month">本月</button>
-        <button data-range="30d">近 30 天</button>
-        <button data-range="all">全部</button>
+
+    <div class="nav-group-label">控制台</div>
+    <nav class="nav" id="nav">
+      <button class="nav-item active" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+        总览
+      </button>
+      <button class="nav-item" data-view="pool">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        账号池
+        <span class="nav-badge ok" id="nav-pool-badge">0/0</span>
+      </button>
+      <button class="nav-item" data-view="gateway">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+        API 网关
+        <span class="nav-badge" id="nav-gw-badge">0 协议</span>
+      </button>
+      <button class="nav-item" data-view="logs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h10M4 18h14"/><circle cx="19" cy="12" r="2"/></svg>
+        实时请求
+        <span class="nav-badge" id="nav-log-badge">0</span>
+      </button>
+      <button class="nav-item" data-view="heat">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M8 2v4M16 2v4M3 10h18M8 14h.01M12 14h.01M16 14h.01M8 18h.01M12 18h.01"/></svg>
+        活跃热力
+      </button>
+    </nav>
+
+    <div class="rail-spacer"></div>
+
+    <div class="rail-card">
+      <div class="rail-card-row">
+        <div class="rail-card-title"><span class="live-dot pulse" id="poll-dot"></span>实时遥测</div>
+        <button class="switch" id="poll-switch" role="switch" aria-checked="true" title="开关 5 秒自动刷新"></button>
       </div>
-      <button class="icon-btn" id="btn-refresh" title="刷新">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-          <path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>
-        </svg>
+      <div class="rail-card-sub">
+        真实号池与协议数据 · 每 5 秒同步<br/>官方积分每 30 秒刷新
+      </div>
+    </div>
+
+    <div class="rail-tools">
+      <button class="rail-btn" id="theme-toggle" title="切换深浅主题">
+        <svg id="theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        <span id="theme-label">浅色</span>
+      </button>
+      <button class="rail-btn" id="btn-cmd-rail" title="命令面板 (Ctrl+K)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span class="kbd">⌘K</span>
       </button>
     </div>
-  </header>
+  </aside>
 
-  <section class="kpis" id="kpis"></section>
+  <!-- ======================== MAIN AREA ======================== -->
+  <div class="main">
+    <header class="topbar">
+      <button class="menu-toggle" id="menu-toggle" aria-label="打开菜单">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="topbar-title-wrap">
+        <div class="topbar-title" id="topbar-title">总览</div>
+        <div class="topbar-sub" id="topbar-sub">正在载入遥测信号…</div>
+      </div>
+      <div class="grow"></div>
+      <div class="seg" id="ranges" role="group" aria-label="时间区间">
+        <button data-range="today" class="on">今日</button>
+        <button data-range="3d">3 日</button>
+        <button data-range="week">本周</button>
+        <button data-range="month">本月</button>
+        <button data-range="30d">30 天</button>
+        <button data-range="all">全部</button>
+      </div>
+      <button class="cmd-trigger" id="btn-cmd">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <span>快捷指令</span>
+        <span class="kbd">Ctrl K</span>
+      </button>
+      <button class="icon-btn" id="btn-refresh" title="强制刷新数据与积分">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
+      </button>
+    </header>
 
-  <section class="panels">
-    <div class="panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">TOKEN 时序</div>
-          <div class="panel-sub" id="chart-sub"></div>
-        </div>
-        <div class="tabs" id="metrics">
-          <button data-metric="tokens" class="on">Token</button>
-          <button data-metric="req">请求数</button>
-          <button data-metric="throughput">吞吐量</button>
-        </div>
-      </div>
-      <div class="chart-scroll">
-        <div id="chart" tabindex="0" role="group" aria-label="用量时序，可用左右方向键切换日期"></div>
-      </div>
-      <div class="legend" id="legend"></div>
-      <div class="tip" id="tip" role="status" aria-live="polite"></div>
-    </div>
+    <main class="content">
+      <!-- ==================== VIEW 1: OVERVIEW ==================== -->
+      <section class="view active" id="view-overview">
+        <div class="bento-kpis" id="kpi-bento"></div>
 
-    <div class="panel">
-      <div class="panel-head">
-        <div>
-          <div class="panel-title">最近请求</div>
-          <div class="panel-sub">实时活动流</div>
-        </div>
-        <div class="panel-link" id="feed-sub"></div>
-      </div>
-      <div class="feed" id="feed"></div>
-    </div>
-  </section>
-
-  <section class="pool-section">
-    <div class="section-head">
-      <div>
-        <h2>账号池</h2>
-        <div class="sub" id="pool-sub"></div>
-      </div>
-      <div class="pool-actions">
-        <select id="strategy" title="调度策略">
-          <option value="balanced">均衡分配</option>
-          <option value="round-robin">加权轮询</option>
-        </select>
-        <button class="ghost" data-act="checkin-all" title="先查活动状态，未领取则领取当日积分">一键签到</button>
-        <button class="primary" id="btn-add">+ 添加账号</button>
-      </div>
-    </div>
-    <div class="grid" id="grid"></div>
-    <div id="empty"></div>
-  </section>
-
-  <section class="panel api-section" id="api-compat">
-    <div class="panel-head">
-      <div>
-        <div class="panel-title">API 兼容</div>
-        <div class="panel-sub">直接使用 WorkBuddy 上游与号池，不启动 CLI</div>
-      </div>
-      <div class="panel-link">Anthropic / OpenAI API</div>
-    </div>
-    <div class="api-grid">
-      <div class="api-card">
-        <div class="api-card-head">
-          <div class="api-icon">A</div>
-          <div class="api-copy">
-            <div class="api-name">Anthropic 协议</div>
-            <div class="api-desc">支持流式文本、tool_use 与 count_tokens</div>
-          </div>
-          <span class="api-state" id="api-state">关闭</span>
-          <button class="switch" id="api-switch" role="switch" aria-checked="false" data-act="api-toggle" title="启用/停用 Anthropic API"></button>
-        </div>
-        <div class="api-endpoint">
-          <span class="api-endpoint-tag">Messages</span>
-          <div class="api-endpoint-copy">
-            <code id="api-endpoint"></code>
-            <small id="api-usage">当前区间 · 0 次 · 0 tok</small>
-          </div>
-          <button class="mini" id="api-copy-endpoint" data-act="api-copy-endpoint" title="复制 Anthropic 接口地址">复制</button>
-        </div>
-        <div class="api-meta" id="api-meta"></div>
-      </div>
-      <div class="api-card api-controls">
-        <div class="api-card-head">
-          <div class="api-icon">⚙</div>
-          <div class="api-copy">
-            <div class="api-name">API 总开关与兼容选项</div>
-            <div class="api-desc">总开关、流式、工具、通道清洗与客户端 Key 策略</div>
-          </div>
-          <span class="api-state" id="api-master-state">关闭</span>
-          <button class="switch" id="api-master-switch" role="switch" aria-checked="false" data-act="api-master-toggle" title="启用/停用 API 总开关"></button>
-        </div>
-        <div class="api-config-grid">
-          <label><input type="checkbox" data-api-config="enabled"> API 总开关</label>
-          <label><input type="checkbox" data-api-config="openai"> OpenAI 协议</label>
-          <label><input type="checkbox" data-api-config="anthropic"> Anthropic 协议</label>
-          <label><input type="checkbox" data-api-config="streaming"> 流式响应</label>
-          <label><input type="checkbox" data-api-config="tools"> 工具调用</label>
-          <label><input type="checkbox" data-api-config="channelSanitize"> 通道兼容清洗</label>
-          <label><input type="checkbox" data-api-config="requireApiKey"> 所有连接要求 API Key</label>
-          <label><input type="checkbox" data-api-config="remoteRequireKey"> 远程连接要求 API Key</label>
-          <label><input type="checkbox" data-api-config="trustProxy"> 信任反向代理</label>
-        </div>
-        <div class="api-fields">
-          <label class="api-field wide"><span>上游地址</span><input data-api-field="upstreamBaseUrl" placeholder="https://copilot.tencent.com"/>（保存即生效）</label>
-          <label class="api-field"><span>默认模型</span><input data-api-field="defaultModel" placeholder="deepseek-v4.1-flash"/></label>
-          <label class="api-field"><span>首字节超时 (ms)</span><input data-api-field="firstByteTimeoutMs" inputmode="numeric"/></label>
-          <label class="api-field"><span>空闲超时 (ms)</span><input data-api-field="idleTimeoutMs" inputmode="numeric"/></label>
-          <label class="api-field"><span>总超时 (ms)</span><input data-api-field="totalTimeoutMs" inputmode="numeric"/></label>
-          <label class="api-field"><span>排队等待 (ms)</span><input data-api-field="queueWaitMs" inputmode="numeric"/></label></div><div class="api-fields"><label class="api-field"><span>单次上游超时 (ms，保存即生效)</span><input data-api-field="timeoutMs" inputmode="numeric"/></label>
-        </div>
-        <div class="api-actions test">
-          <button class="ghost" data-act="api-test-openai">测试 OpenAI 文本</button>
-          <button class="ghost" data-act="api-test-anthropic">测试 Anthropic 工具</button>
-          <span class="grow"></span>
-          <button class="primary" data-act="api-save-settings">保存连接配置</button>
-        </div>
-        <div class="api-test-note">测试只显示 ok、耗时、账号与错误码，不显示提示词、token 或完整 Key。</div>
-        <div class="api-test-result" id="api-test-result"></div>
-      </div>
-      <div class="api-card">
-        <div class="api-card-head">
-          <div class="api-icon">#</div>
-          <div class="api-copy">
-            <div class="api-name">客户端密钥</div>
-            <div class="api-desc">Anthropic / OpenAI 共用；回环地址免 Key；仅保存摘要</div>
-          </div>
-          <button class="mini danger" data-act="api-key-reset">重置全部</button>
-          <button class="ghost" data-act="api-key-create">生成新 Key</button>
-        </div>
-        <div id="api-keys"></div>
-      </div>
-      <div class="api-card">
-        <div class="api-card-head">
-          <div class="api-icon">O</div>
-          <div class="api-copy">
-            <div class="api-name">OpenAI 协议</div>
-            <div class="api-desc">Chat SSE、Responses HTTP/WS、工具与模型目录</div>
-          </div>
-          <span class="api-state" id="api-openai-state">关闭</span>
-          <button class="switch" id="api-openai-switch" role="switch" aria-checked="false" data-act="api-openai-toggle" title="启用/停用 OpenAI API"></button>
-        </div>
-        <div class="api-endpoints" id="api-openai-endpoints">
-          <div class="api-endpoint">
-            <span class="api-endpoint-tag">Chat</span>
-            <div class="api-endpoint-copy">
-              <code id="api-openai-endpoint"></code>
-              <small>当前区间 · 0 次 · 0 tok</small>
+        <div class="bento-main">
+          <div class="surface panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-kicker">Telemetry Series</div>
+                <div class="panel-title">用量与吞吐时序</div>
+                <div class="panel-sub" id="chart-sub">—</div>
+              </div>
+              <div class="seg" id="metrics">
+                <button data-metric="tokens" class="on">Token</button>
+                <button data-metric="req">请求数</button>
+                <button data-metric="throughput">吞吐量</button>
+                <button data-metric="credit">积分</button>
+                <button data-metric="cache">缓存率</button>
+              </div>
             </div>
-            <button class="mini" data-act="api-copy-openai-endpoint" title="复制 OpenAI Chat 接口地址">复制</button>
+            <div class="chart-wrap" id="chart-wrap" tabindex="0" aria-label="时序图，可用左右方向键切换采样点">
+              <div id="main-chart"></div>
+              <div class="chart-tooltip" id="chart-tip" role="status" aria-live="polite"></div>
+            </div>
+            <div class="chart-footer">
+              <div class="legend-pills" id="chart-legend"></div>
+              <div class="mono" id="chart-peak">峰值 —</div>
+            </div>
+          </div>
+
+          <div class="surface feed-panel">
+            <div class="panel-head" style="margin-bottom:10px">
+              <div>
+                <div class="panel-kicker">Live Stream</div>
+                <div class="panel-title">最近请求</div>
+                <div class="panel-sub">点击任一记录查看调度与耗时详情</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-goto="logs">全部 →</button>
+            </div>
+            <div class="feed-list" id="overview-feed"></div>
           </div>
         </div>
-        <div class="api-meta" id="api-openai-meta"></div>
-        <div class="api-option">
-          <div><b>Responses 持久化</b><small>保存已完成的响应，允许 previous_response_id 续接</small></div>
-          <button class="switch" id="api-responses-persistence-switch" role="switch" aria-checked="false" data-act="api-responses-persistence-toggle" title="启用/停用 Responses 持久化"></button>
-        </div>
-        <div class="api-option">
-          <div><b>续跑提示</b><small>在 Responses 请求中提示模型可续接取消片段</small></div>
-          <button class="switch" id="api-responses-nudge-switch" role="switch" aria-checked="false" data-act="api-responses-nudge-toggle" title="启用/停用 Responses 续跑提示"></button>
-        </div>
-        <div class="api-option">
-          <div><b>回合续跑约束</b><small>对编码 Agent（codex / dsh）在消息末尾追加「未完成必须继续调用工具」的 system 约束</small></div>
-          <button class="switch" id="api-continuation-nudge-switch" role="switch" aria-checked="false" data-act="api-continuation-nudge-toggle" title="启用/停用回合续跑约束"></button>
-        </div>
-        <div class="api-option">
-          <div><b>截停续跑（判定层）</b><small>模型只宣布下一步却不发工具调用时，桥接自己再要一轮（仅 /v1/responses，最多 1 次）</small></div>
-          <button class="switch" id="api-continuation-retry-switch" role="switch" aria-checked="false" data-act="api-continuation-retry-toggle" title="启用/停用截停续跑"></button>
-        </div>
-      </div>
-    </div>
-  </section>
 
-  <section class="panel heat-panel">
-    <div class="panel-head">
-      <div>
-        <div class="panel-title">工作回潮</div>
-        <div class="panel-sub">近一年每日活动</div>
-      </div>
-      <div class="panel-link" id="heat-sub"></div>
-    </div>
-    <div class="heat-inner">
-      <div class="heat-main">
-        <div class="heat-months" id="heat-months"></div>
-        <div class="heat-body">
-          <div class="heat-days"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span></div>
-          <div class="heat-grid" id="heat"></div>
-        </div>
-      </div>
-      <div class="heat-stats" id="heat-stats"></div>
-    </div>
-    <div class="heat-foot">
-      <div class="heat-note" id="heat-note"></div>
-      <div class="heat-legend">少
-        <i style="background:var(--h0)"></i><i style="background:var(--h1)"></i>
-        <i style="background:var(--h2)"></i><i style="background:var(--h3)"></i>
-        <i style="background:var(--h4)"></i> 多
-      </div>
-    </div>
-  </section>
+        <div class="bento-bottom">
+          <div class="surface panel">
+            <div class="panel-head" style="margin-bottom:12px">
+              <div>
+                <div class="panel-kicker">Fleet Snapshot</div>
+                <div class="panel-title">号池实时负载</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-goto="pool">管理号池 →</button>
+            </div>
+            <div class="fleet-mini-list" id="fleet-mini"></div>
+          </div>
 
-  <div class="footnote">
-    调度顺序：先排除<b>停用 / 未登录 / 冷却中 / 并发已满 / 当日预算用尽</b>的账号，
-    再按 <b>空闲 → 权重归一后的 token 用量 → 最久未使用</b> 排序取第一个。
-    任务失败且尚未产出内容时自动换号，最多 3 次。<br/>
-    总积分只累加查询成功且可量化的官方余额；不限量单独显示，不混入有限积分；
-    查询失败或未知显示失败/<b>—</b>，不会伪装成 0。官方积分每 30 秒刷新。<br/>
-    本地 token / 每日预算只是桥接的用量拦截口径，不是官方积分，也不做费用换算。<br/>
-    零积分自动停用能力默认关闭，页面不提供开关。
-    数据目录：<code>{{HOME}}</code>
+          <div class="surface panel">
+            <div class="panel-head" style="margin-bottom:8px">
+              <div>
+                <div class="panel-kicker">Protocol & Model Mix</div>
+                <div class="panel-title">协议分布</div>
+              </div>
+              <span class="tag" id="mix-total">—</span>
+            </div>
+            <div class="dist-bar" id="proto-dist-bar"></div>
+            <div class="dist-list" id="proto-dist-list"></div>
+          </div>
+
+          <div class="surface panel">
+            <div class="panel-head" style="margin-bottom:8px">
+              <div>
+                <div class="panel-kicker">Activity Rhythm</div>
+                <div class="panel-title">近期工作回潮</div>
+              </div>
+              <button class="btn btn-ghost btn-sm" data-goto="heat">全年 →</button>
+            </div>
+            <div class="panel-sub" id="mini-heat-sub">—</div>
+            <div class="mini-heat" id="mini-heat"></div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;font-size:11px;color:var(--ink-3)">
+              <span class="mono" id="mini-heat-streak">—</span>
+              <span style="display:inline-flex;align-items:center;gap:4px">少
+                <i style="width:9px;height:9px;border-radius:2px;background:var(--h0);display:inline-block"></i>
+                <i style="width:9px;height:9px;border-radius:2px;background:var(--h1);display:inline-block"></i>
+                <i style="width:9px;height:9px;border-radius:2px;background:var(--h2);display:inline-block"></i>
+                <i style="width:9px;height:9px;border-radius:2px;background:var(--h3);display:inline-block"></i>
+                <i style="width:9px;height:9px;border-radius:2px;background:var(--h4);display:inline-block"></i>
+                多</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 2: ACCOUNT POOL ==================== -->
+      <section class="view" id="view-pool">
+        <div class="pipeline-strip" id="pipeline-strip"></div>
+        <div class="pool-toolbar">
+          <div class="filter-pills" id="pool-filters">
+            <button class="filter-pill on" data-filter="all">全部<span id="pf-all">0</span></button>
+            <button class="filter-pill" data-filter="ready">就绪<span id="pf-ready">0</span></button>
+            <button class="filter-pill" data-filter="cooling">冷却中<span id="pf-cooling">0</span></button>
+            <button class="filter-pill" data-filter="disabled">已停用<span id="pf-disabled">0</span></button>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <div class="seg" id="strategy-seg">
+              <button data-strategy="balanced" class="on">均衡分配</button>
+              <button data-strategy="round-robin">加权轮询</button>
+            </div>
+            <button class="btn" id="btn-checkin-all" data-act="checkin-all">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 12l2 2 4-4"/><path d="M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0z"/></svg>
+              一键签到
+            </button>
+            <button class="btn btn-primary" id="btn-add-account" data-act="add">+ 添加账号</button>
+          </div>
+        </div>
+        <div class="pool-grid" id="pool-grid"></div>
+      </section>
+
+      <!-- ==================== VIEW 3: API GATEWAY ==================== -->
+      <section class="view" id="view-gateway">
+        <div class="surface topology-card">
+          <div class="panel-head" style="margin-bottom:4px">
+            <div>
+              <div class="panel-kicker">Gateway Topology</div>
+              <div class="panel-title">直连上游转发链路</div>
+              <div class="panel-sub">Anthropic / OpenAI 兼容请求直接走 WorkBuddy 上游与号池租约，不启动 CLI 子进程</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="pill ready" id="gw-master-pill"><i></i>总开关已启用</span>
+              <button class="switch" id="gw-master-switch" role="switch" aria-checked="false" data-act="api-master-toggle" title="API 总开关"></button>
+            </div>
+          </div>
+          <svg class="topology-svg" viewBox="0 0 920 122" fill="none" id="topology-svg">
+            <path d="M180 61 L290 61" stroke="var(--accent)" stroke-width="2" stroke-opacity="0.6" class="flow-line"/>
+            <path d="M490 61 L585 61" stroke="var(--ok)" stroke-width="2" stroke-opacity="0.65" class="flow-line"/>
+            <path d="M735 61 L800 61" stroke="var(--violet)" stroke-width="2" stroke-opacity="0.65" class="flow-line"/>
+            <rect x="8" y="20" width="172" height="82" rx="12" fill="var(--surface-2)" stroke="var(--line-strong)"/>
+            <text x="24" y="46" font-size="10.5" fill="var(--ink-3)" font-family="var(--font-mono)" font-weight="600">CLIENTS</text>
+            <text x="24" y="68" font-size="13" fill="var(--ink)" font-weight="600">Codex · Claude Code</text>
+            <text x="24" y="86" font-size="11" fill="var(--ink-3)" font-family="var(--font-mono)">Cursor · DSH · SDK</text>
+            <rect x="290" y="14" width="200" height="94" rx="12" fill="var(--surface-2)" stroke="var(--accent-line)" stroke-width="1.5"/>
+            <text x="306" y="39" font-size="10.5" fill="var(--accent-bright)" font-family="var(--font-mono)" font-weight="600">WORKBUDDY BRIDGE</text>
+            <text x="306" y="61" font-size="13" fill="var(--ink)" font-weight="650">协议适配 · 回合台账</text>
+            <text x="306" y="81" font-size="10.5" fill="var(--ink-3)" font-family="var(--font-mono)">/v1/messages · /v1/responses</text>
+            <text x="306" y="96" font-size="10.5" fill="var(--ink-3)" font-family="var(--font-mono)">鉴权 · 清洗 · 截停续跑</text>
+            <rect x="585" y="20" width="150" height="82" rx="12" fill="var(--surface-2)" stroke="var(--ok-line)"/>
+            <text x="601" y="46" font-size="10.5" fill="var(--ok)" font-family="var(--font-mono)" font-weight="600">LEASE POOL</text>
+            <text x="601" y="68" font-size="13" fill="var(--ink)" font-weight="600" id="topo-pool-count">0/0 可用</text>
+            <text x="601" y="86" font-size="11" fill="var(--ink-3)" font-family="var(--font-mono)">自动换号 ×3</text>
+            <rect x="800" y="20" width="112" height="82" rx="12" fill="var(--surface-2)" stroke="var(--line-strong)"/>
+            <text x="816" y="46" font-size="10.5" fill="var(--violet)" font-family="var(--font-mono)" font-weight="600">UPSTREAM</text>
+            <text x="816" y="68" font-size="13" fill="var(--ink)" font-weight="600">WorkBuddy</text>
+            <text x="816" y="86" font-size="10.5" fill="var(--ink-3)" font-family="var(--font-mono)">TLS · SSE</text>
+          </svg>
+        </div>
+
+        <div class="gw-grid gw-proto-grid">
+          <!-- Anthropic -->
+          <div class="surface panel gw-proto-card">
+            <div class="proto-head">
+              <div class="proto-icon" style="background:var(--accent-soft);color:var(--accent-bright);border:1px solid var(--accent-line)">A</div>
+              <div style="flex:1;min-width:0">
+                <div class="panel-title" style="margin:0">Anthropic 协议</div>
+                <div class="panel-sub">流式文本、tool_use 与 count_tokens</div>
+              </div>
+              <span class="pill ready" id="ant-pill"><i></i>已关闭</span>
+              <button class="switch" id="ant-switch" role="switch" aria-checked="false" data-act="api-toggle"></button>
+            </div>
+            <div class="endpoint-list" id="api-endpoints">
+              <div class="endpoint-row">
+                <span class="proto-tag anthropic">POST</span>
+                <div style="flex:1;min-width:0">
+                  <code id="api-endpoint" data-endpoint-path="/v1/messages"></code>
+                  <small id="ant-usage">当前区间 · —</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-endpoint" data-url="/v1/messages">复制</button>
+              </div>
+              <div class="endpoint-row">
+                <span class="proto-tag anthropic">POST</span>
+                <div style="flex:1;min-width:0">
+                  <code data-endpoint-path="/v1/messages/count_tokens"></code>
+                  <small>保守估算 · 不用于精确计费</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-endpoint" data-url="/v1/messages/count_tokens">复制</button>
+              </div>
+            </div>
+            <div class="api-meta" id="api-meta"></div>
+            <div class="probe-zone">
+              <div class="probe-bar">
+                <button class="btn btn-sm probe-btn" data-act="api-test-anthropic" id="btn-smoke-ant">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4Z"/></svg>
+                  测试 Anthropic 工具
+                </button>
+                <span class="probe-when" id="probe-when-anthropic">工具调用 + 结果回传两轮探测</span>
+              </div>
+              <div class="probe-slot" id="smoke-ant-res" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <!-- OpenAI -->
+          <div class="surface panel gw-proto-card">
+            <div class="proto-head">
+              <div class="proto-icon" style="background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)">O</div>
+              <div style="flex:1;min-width:0">
+                <div class="panel-title" style="margin:0">OpenAI 协议</div>
+                <div class="panel-sub">Chat SSE、Responses HTTP/WS 与模型目录</div>
+              </div>
+              <span class="pill ready" id="oai-pill"><i></i>已关闭</span>
+              <button class="switch" id="oai-switch" role="switch" aria-checked="false" data-act="api-openai-toggle"></button>
+            </div>
+            <div class="endpoint-list" id="api-openai-endpoints">
+              <div class="endpoint-row">
+                <span class="proto-tag chat">POST</span>
+                <div style="flex:1;min-width:0">
+                  <code id="api-openai-endpoint" data-endpoint-path="/v1/chat/completions"></code>
+                  <small id="chat-usage">当前区间 · —</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-openai-endpoint" data-url="/v1/chat/completions">复制</button>
+              </div>
+              <div class="endpoint-row">
+                <span class="proto-tag responses">WS/POST</span>
+                <div style="flex:1;min-width:0">
+                  <code data-endpoint-path="/v1/responses"></code>
+                  <small id="rsp-usage">当前区间 · —</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-endpoint" data-url="/v1/responses">复制</button>
+              </div>
+              <div class="endpoint-row">
+                <span class="proto-tag responses">GET</span>
+                <div style="flex:1;min-width:0">
+                  <code data-endpoint-path="/v1/models"></code>
+                  <small>模型目录；“获取可用模型”使用此地址</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-endpoint" data-url="/v1/models">复制</button>
+              </div>
+              <div class="endpoint-row">
+                <span class="proto-tag chat">BASE</span>
+                <div style="flex:1;min-width:0">
+                  <code data-endpoint-path="/v1"></code>
+                  <small>客户端填这里，不要带 /responses 或 /chat/completions</small>
+                </div>
+                <button class="btn btn-ghost btn-sm" data-act="api-copy-endpoint" data-url="/v1">复制</button>
+              </div>
+            </div>
+            <div class="api-meta" id="api-openai-meta"></div>
+            <div class="option-row">
+              <div><b>Responses 持久化</b><small>保存已完成响应，支持 previous_response_id 续接</small></div>
+              <button class="switch" id="api-responses-persistence-switch" role="switch" aria-checked="false" data-act="api-responses-persistence-toggle" title="启用/停用 Responses 持久化"></button>
+            </div>
+            <div class="option-row">
+              <div><b>Responses 续跑提示</b><small>在 Responses 请求中提示模型可续接取消片段</small></div>
+              <button class="switch" id="api-responses-nudge-switch" role="switch" aria-checked="false" data-act="api-responses-nudge-toggle" title="启用/停用 Responses 续跑提示"></button>
+            </div>
+            <div class="option-row">
+              <div><b>回合续跑约束</b><small>对 codex / dsh 追加「未完成须继续调工具」约束</small></div>
+              <button class="switch" id="api-continuation-nudge-switch" role="switch" aria-checked="false" data-act="api-continuation-nudge-toggle" title="启用/停用回合续跑约束"></button>
+            </div>
+            <div class="option-row">
+              <div><b>截停续跑（判定层）</b><small>宣布下一步却未发工具调用时补要一轮（最多 1 次）</small></div>
+              <button class="switch" id="api-continuation-retry-switch" role="switch" aria-checked="false" data-act="api-continuation-retry-toggle" title="启用/停用截停续跑"></button>
+            </div>
+            <div class="probe-zone">
+              <div class="probe-bar">
+                <button class="btn btn-sm probe-btn" data-act="api-test-openai" id="btn-smoke-oai">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 11 13"/><path d="m22 2-7 20-4-9-9-4Z"/></svg>
+                  测试 OpenAI 文本
+                </button>
+                <span class="probe-when" id="probe-when-openai">Chat 文本直连探测 · 不显示提示词与 Key</span>
+              </div>
+              <div class="probe-slot" id="smoke-oai-res" aria-live="polite"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Claude Code 安全审核（分类器）专属策略：不混在通用超时配置里，给清晰的链路预览与独立保存 -->
+        <div class="surface panel classifier-panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-kicker">Auto-Mode Guardrail</div>
+              <div class="panel-title">Claude Code 安全审核</div>
+              <div class="panel-sub">仅作用于带安全监控标识的分类器请求：自动关闭冗长思考（推理固定 none），触限可自动切换兜底模型；普通对话请求完全不受影响</div>
+            </div>
+            <div class="clf-head-actions">
+              <span class="pill ready" id="clf-status-pill"><i></i>跟随请求模型</span>
+              <button class="btn btn-primary btn-sm" data-act="classifier-save" id="btn-save-classifier">保存审核配置</button>
+            </div>
+          </div>
+
+          <div class="clf-layout">
+            <div class="clf-inputs">
+              <div class="clf-field-card">
+                <div class="clf-field-head">
+                  <b>安全审核模型（Claude Code）</b>
+                  <span class="clf-badge">可选 · 留空跟随主对话</span>
+                </div>
+                <input class="clf-input" data-api-field="classifierModel" list="clf-model-suggestions" placeholder="留空则跟随客户端请求模型" autocomplete="off" spellcheck="false"/>
+                <small class="clf-help">识别 Claude Code auto 模式的安全监控请求后，将出站模型改写为这里指定的模型</small>
+              </div>
+
+              <div class="clf-field-card">
+                <div class="clf-field-head">
+                  <b>审核触限兜底模型</b>
+                  <span class="clf-badge">可选 · 留空不切换</span>
+                </div>
+                <input class="clf-input" data-api-field="classifierFallbackModel" list="clf-model-suggestions" placeholder="如 hy4.1-flash-paid，留空不切换" autocomplete="off" spellcheck="false"/>
+                <small class="clf-help">主审核模型返回 429 限流或冷却拿不到号时自动切换兜底模型重试</small>
+              </div>
+            </div>
+
+            <div class="clf-flow-card">
+              <div class="clf-flow-head">
+                <span>当前生效策略</span>
+                <small class="clf-dirty-hint" id="clf-dirty-hint" style="display:none">有未保存修改</small>
+              </div>
+              <div class="clf-flow" id="clf-flow"></div>
+              <datalist id="clf-model-suggestions"></datalist>
+            </div>
+          </div>
+        </div>
+
+        <div class="gw-grid">
+          <!-- Gateway Settings -->
+          <div class="surface panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-kicker">Connection & Guardrails</div>
+                <div class="panel-title">API 总开关与兼容策略</div>
+              </div>
+              <button class="btn btn-primary btn-sm" data-act="api-save-settings" id="btn-save-cfg" title="保存下方上游地址与超时文本参数（滑块开关已即时保存）">保存配置</button>
+            </div>
+            <div class="cfg-switch-grid" id="cfg-checks">
+              <div class="cfg-switch-item" data-cfg-card="enabled">
+                <div class="cfg-switch-text"><b>API 总开关</b><small>统一启停下方所有兼容接口（与顶部开关同步）</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="enabled" data-act="cfg-switch-toggle" data-cfg-field="enabled" aria-label="API 总开关"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="anthropic">
+                <div class="cfg-switch-text"><b>Anthropic 协议</b><small>开放 /v1/messages 与 count_tokens</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="anthropic" data-act="cfg-switch-toggle" data-cfg-field="anthropic" aria-label="Anthropic 协议"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="openai">
+                <div class="cfg-switch-text"><b>OpenAI 协议</b><small>开放 Chat Completions 与 Responses API</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="openai" data-act="cfg-switch-toggle" data-cfg-field="openai" aria-label="OpenAI 协议"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="streaming">
+                <div class="cfg-switch-text"><b>流式响应</b><small>允许客户端使用 SSE 流式接收输出</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="streaming" data-act="cfg-switch-toggle" data-cfg-field="streaming" aria-label="流式响应"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="tools">
+                <div class="cfg-switch-text"><b>工具调用</b><small>允许 tools / tool_use 透传给上游模型</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="tools" data-act="cfg-switch-toggle" data-cfg-field="tools" aria-label="工具调用"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="channelSanitize">
+                <div class="cfg-switch-text"><b>通道兼容清洗</b><small>清洗上游不识别的字段与异常参数</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="channelSanitize" data-act="cfg-switch-toggle" data-cfg-field="channelSanitize" aria-label="通道兼容清洗"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="requireApiKey">
+                <div class="cfg-switch-text"><b>所有连接要求 API Key</b><small>开启后本机回环访问也必须携带 Key</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="false" data-api-config="requireApiKey" data-act="cfg-switch-toggle" data-cfg-field="requireApiKey" aria-label="所有连接要求 API Key"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="remoteRequireKey">
+                <div class="cfg-switch-text"><b>远程连接要求 API Key</b><small>非本机回环来源必须携带客户端 Key</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="true" data-api-config="remoteRequireKey" data-act="cfg-switch-toggle" data-cfg-field="remoteRequireKey" aria-label="远程连接要求 API Key"></button>
+              </div>
+              <div class="cfg-switch-item" data-cfg-card="trustProxy">
+                <div class="cfg-switch-text"><b>信任反向代理</b><small>信任 X-Forwarded-For 识别来源 IP（需反代可信）</small></div>
+                <button type="button" class="switch" role="switch" aria-checked="false" data-api-config="trustProxy" data-act="cfg-switch-toggle" data-cfg-field="trustProxy" aria-label="信任反向代理"></button>
+              </div>
+            </div>
+            <div class="cfg-section-head">
+              <span>上游与超时参数</span>
+              <small>修改文本项后点击右上角「保存配置」生效；滑块开关拨动即生效</small>
+            </div>
+            <div class="cfg-fields" id="cfg-fields">
+              <div class="field wide"><label>上游地址</label><input data-api-field="upstreamBaseUrl" placeholder="https://copilot.tencent.com"/></div>
+              <div class="field"><label>默认模型</label><input data-api-field="defaultModel" placeholder="deepseek-v4.1-flash"/></div>
+              <div class="field"><label>首字节超时 (ms)</label><input data-api-field="firstByteTimeoutMs" inputmode="numeric"/></div>
+              <div class="field"><label>空闲超时 (ms)</label><input data-api-field="idleTimeoutMs" inputmode="numeric"/></div>
+              <div class="field"><label>总超时 (ms)</label><input data-api-field="totalTimeoutMs" inputmode="numeric"/></div>
+              <div class="field"><label>单次上游超时 (ms，保存即生效)</label><input data-api-field="timeoutMs" inputmode="numeric"/></div>
+            </div>
+          </div>
+
+          <!-- Client Key Vault -->
+          <div class="surface panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-kicker">Key Vault</div>
+                <div class="panel-title">客户端密钥</div>
+                <div class="panel-sub">Anthropic / OpenAI 共用 · 服务端仅保存摘要</div>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-ghost btn-sm" data-act="api-key-reset" id="btn-reset-keys">重置全部</button>
+                <button class="btn btn-primary btn-sm" data-act="api-key-create" id="btn-create-key">+ 生成 Key</button>
+              </div>
+            </div>
+            <div class="key-table" id="key-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 4: REQUEST LOGS ==================== -->
+      <section class="view" id="view-logs">
+        <div class="log-toolbar">
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input class="input" id="log-search" placeholder="搜索模型、账号、Key…"/>
+          </div>
+          <div class="filter-pills" id="log-proto-filters">
+            <button class="filter-pill on" data-lproto="all">全部协议</button>
+            <button class="filter-pill" data-lproto="anthropic">Anthropic</button>
+            <button class="filter-pill" data-lproto="chat">Chat</button>
+            <button class="filter-pill" data-lproto="responses">Responses</button>
+            <button class="filter-pill" data-lproto="mcp">其他 / MCP</button>
+          </div>
+          <div class="filter-pills" id="log-status-filters">
+            <button class="filter-pill on" data-lstatus="all">全部状态</button>
+            <button class="filter-pill" data-lstatus="ok">成功</button>
+            <button class="filter-pill" data-lstatus="fail">异常 / 429</button>
+          </div>
+          <div class="grow"></div>
+          <button class="btn btn-sm" id="btn-log-pause">暂停实时</button>
+        </div>
+
+        <div class="surface" style="overflow:hidden">
+          <div class="table-wrap">
+            <table class="trace-table">
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>协议</th>
+                  <th>模型</th>
+                  <th>账号</th>
+                  <th>Token（入/出）</th>
+                  <th>缓存命中</th>
+                  <th>耗时</th>
+                  <th>解码速度</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody id="log-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VIEW 5: HEATMAP ==================== -->
+      <section class="view" id="view-heat">
+        <div class="heat-kpis" id="heat-kpis"></div>
+        <div class="surface panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-kicker">52-Week Activity</div>
+              <div class="panel-title">工作回潮 · 年度调用热力图</div>
+              <div class="panel-sub" id="heat-sub">—</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--ink-3)">
+              少
+              <i style="width:11px;height:11px;border-radius:2.5px;background:var(--h0);display:inline-block"></i>
+              <i style="width:11px;height:11px;border-radius:2.5px;background:var(--h1);display:inline-block"></i>
+              <i style="width:11px;height:11px;border-radius:2.5px;background:var(--h2);display:inline-block"></i>
+              <i style="width:11px;height:11px;border-radius:2.5px;background:var(--h3);display:inline-block"></i>
+              <i style="width:11px;height:11px;border-radius:2.5px;background:var(--h4);display:inline-block"></i>
+              多
+            </div>
+          </div>
+          <div class="heat-scroll">
+            <div class="heat-months" id="heat-months"></div>
+            <div class="heat-body">
+              <div class="heat-weekdays"><span>一</span><span></span><span>三</span><span></span><span>五</span><span></span><span>日</span></div>
+              <div class="heat-cells" id="heat-cells"></div>
+            </div>
+          </div>
+        </div>
+        <div class="heat-charts">
+          <div class="surface panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-kicker">Monthly Volume</div>
+                <div class="panel-title">近 12 个月 Token 分布</div>
+              </div>
+            </div>
+            <svg class="bar-chart-svg" id="monthly-chart"></svg>
+          </div>
+          <div class="surface panel">
+            <div class="panel-head">
+              <div>
+                <div class="panel-kicker">Circadian Pattern</div>
+                <div class="panel-title">24 小时调用节律</div>
+              </div>
+            </div>
+            <svg class="bar-chart-svg" id="hourly-chart"></svg>
+          </div>
+        </div>
+      </section>
+
+      <footer class="footnote">
+        <span>调度顺序：排除 <b>停用 / 未登录 / 冷却中 / 并发已满 / 预算用尽</b> → <b>空闲 → 权重归一用量 → 最久未使用</b> · 失败未吐内容自动换号 ×3</span>
+        <span>总积分只累加查询成功且可量化的官方余额；不限量单独显示，不混入有限积分；查询失败或未知显示失败/<b>—</b>，不会伪装成 0。官方积分每 30 秒刷新。</span>
+        <span>本地 token / 每日预算只是桥接的用量拦截口径，不是官方积分，也不做费用换算。积分用量按成功查询到的官方余额差值累计；周期回补算重置，查询失败不计成消耗。零积分自动停用能力默认关闭，页面不提供开关。</span>
+        <span class="mono">数据目录：<code>{{HOME}}</code></span>
+      </footer>
+    </main>
   </div>
 </div>
 
-<div class="mask" id="mask"><div class="modal" id="modal"></div></div>
-<div class="toast" id="toast"></div>
+<!-- ======================== OVERLAYS ======================== -->
+<div class="backdrop" id="backdrop"></div>
+
+<aside class="drawer" id="drawer" aria-label="请求追踪详情">
+  <div class="drawer-head">
+    <div>
+      <div class="panel-kicker">Trace Inspector</div>
+      <div class="panel-title mono" id="dr-id">req_—</div>
+    </div>
+    <button class="icon-btn" id="dr-close" aria-label="关闭">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body" id="dr-body"></div>
+</aside>
+
+<div class="modal" id="modal" role="dialog" aria-modal="true"></div>
+
+<div class="cmd-modal" id="cmd-modal" role="dialog" aria-label="命令面板">
+  <input class="cmd-input" id="cmd-input" placeholder="输入命令或视图名（如：切换主题、一键签到、API 网关）…"/>
+  <div class="cmd-list" id="cmd-list"></div>
+</div>
+
+<div class="heat-tip" id="heat-tip"></div>
+<div class="toast-stack" id="toasts"></div>
 <script>window.__WB_ADMIN__={token:{{TOKEN_JSON}}};</script>
 <script type="module" src="/admin/assets/scripts/app.js"></script>
 </body></html>

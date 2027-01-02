@@ -1,30 +1,196 @@
-/* 设计令牌、暗色主题与全局基线。
-   只放变量和 reset；组件样式在 dashboard.css，断点在 responsive.css。 */
-  :root{
-    color-scheme:light dark;
-    --bg:#f5f5f9; --card:#fff; --fg:#17171e; --sub:#666777; --muted:#9b9cab;
-    --line:#ededf4; --line2:#e2e2ec; --soft:#f7f6fc;
-    --brand:#8b7cf6; --brand2:#b9a9ff; --brand-deep:#7357e8;
-    --ok:#18a558; --bad:#e5484d; --warn:#e9a23b; --idle:#a3a3b2;
-    --h0:#f1eefb; --h1:#ded5fb; --h2:#c3b2f8; --h3:#a184f6; --h4:#7c5cf0;
-    --radius:14px;
-    --shadow:0 1px 2px rgba(20,20,40,.04), 0 10px 28px -20px rgba(20,20,40,.35);
-  }
-  @media (prefers-color-scheme:dark){
-    :root{
-      --bg:#0d0d12; --card:#15151d; --fg:#f2f2f7; --sub:#a2a2b2; --muted:#70707f;
-      --line:#25252f; --line2:#31313d; --soft:#1a1a24;
-      --brand:#9a86ff; --brand2:#7b64d8; --brand-deep:#b3a2ff;
-      --ok:#34c47c; --bad:#ff6b70; --warn:#f0b45c; --idle:#6b6b7a;
-      --h0:#1c1c26; --h1:#2c2549; --h2:#41366f; --h3:#63509f; --h4:#8f77e8;
-      --shadow:0 1px 2px rgba(0,0,0,.5), 0 14px 36px -22px rgba(0,0,0,.9);
-    }
-  }
-  *{box-sizing:border-box}
-  html,body{margin:0}
-  body{background:var(--bg);color:var(--fg);
-       font:13.5px/1.55 ui-sans-serif,-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
-       -webkit-font-smoothing:antialiased}
-  .wrap{max-width:1320px;margin:0 auto;padding:22px 22px 56px}
-  button,select,input{font:inherit;color:inherit}
-  b,strong{font-weight:600}
+/* ============================================================================
+   Design System — Precision Telemetry Console
+   Dual theme: Obsidian (dark) & Studio Paper (light)
+   Zero external fonts / CDNs — 100% self-contained
+   ============================================================================ */
+:root {
+  --font-sans: 'Inter', 'SF Pro Display', 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Cascadia Code', 'SFMono-Regular', ui-monospace, Consolas, Menlo, monospace;
+
+  --r-xs: 6px;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 20px;
+  --r-full: 999px;
+
+  --sidebar-w: 236px;
+  --topbar-h: 64px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-fast: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #08090C;
+  --bg-subtle: #0C0E13;
+  --rail: #0B0D12;
+  --surface: #111319;
+  --surface-2: #161922;
+  --surface-3: #1C202B;
+  --surface-hover: #191D27;
+  --glass: rgba(14, 16, 22, 0.78);
+
+  --line: rgba(255, 255, 255, 0.065);
+  --line-strong: rgba(255, 255, 255, 0.12);
+  --line-focus: rgba(79, 124, 255, 0.55);
+
+  --ink: #F2F4F8;
+  --ink-2: #A6ADBC;
+  --ink-3: #6C7486;
+  --ink-4: #4A5161;
+
+  --accent: #4F7CFF;
+  --accent-bright: #7A9EFF;
+  --accent-soft: rgba(79, 124, 255, 0.13);
+  --accent-line: rgba(79, 124, 255, 0.28);
+
+  --ok: #22C58B;
+  --ok-soft: rgba(34, 197, 139, 0.12);
+  --ok-line: rgba(34, 197, 139, 0.26);
+
+  --warn: #F0A940;
+  --warn-soft: rgba(240, 169, 64, 0.12);
+  --warn-line: rgba(240, 169, 64, 0.28);
+
+  --bad: #F25F66;
+  --bad-soft: rgba(242, 95, 102, 0.12);
+  --bad-line: rgba(242, 95, 102, 0.28);
+
+  --violet: #9B7CFF;
+  --violet-soft: rgba(155, 124, 255, 0.13);
+  --cyan: #2CC8D8;
+  --cyan-soft: rgba(44, 200, 216, 0.12);
+
+  --h0: #141720;
+  --h1: #16264A;
+  --h2: #1E3E85;
+  --h3: #3060CC;
+  --h4: #5C8BFF;
+
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 30px -12px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --shadow-lg: 0 28px 64px -16px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --grid-dot: rgba(255, 255, 255, 0.032);
+  --hero-glow: radial-gradient(640px 260px at 14% 0%, rgba(79, 124, 255, 0.14), transparent 65%),
+               radial-gradient(500px 220px at 90% 10%, rgba(34, 197, 139, 0.08), transparent 60%);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F3F2EE;
+  --bg-subtle: #ECEBE5;
+  --rail: #FAF9F6;
+  --surface: #FFFFFF;
+  --surface-2: #F7F6F2;
+  --surface-3: #EFECE6;
+  --surface-hover: #F5F4F0;
+  --glass: rgba(243, 242, 238, 0.82);
+
+  --line: rgba(15, 18, 25, 0.08);
+  --line-strong: rgba(15, 18, 25, 0.14);
+  --line-focus: rgba(37, 87, 214, 0.45);
+
+  --ink: #111318;
+  --ink-2: #4E5462;
+  --ink-3: #7A808F;
+  --ink-4: #A6ACB8;
+
+  --accent: #2557D6;
+  --accent-bright: #1E47B5;
+  --accent-soft: rgba(37, 87, 214, 0.09);
+  --accent-line: rgba(37, 87, 214, 0.22);
+
+  --ok: #0E9A68;
+  --ok-soft: rgba(14, 154, 104, 0.09);
+  --ok-line: rgba(14, 154, 104, 0.24);
+
+  --warn: #C47A10;
+  --warn-soft: rgba(217, 138, 24, 0.11);
+  --warn-line: rgba(217, 138, 24, 0.26);
+
+  --bad: #CF333B;
+  --bad-soft: rgba(207, 51, 59, 0.09);
+  --bad-line: rgba(207, 51, 59, 0.22);
+
+  --violet: #6849D9;
+  --violet-soft: rgba(104, 73, 217, 0.09);
+  --cyan: #0A8C9C;
+  --cyan-soft: rgba(10, 140, 156, 0.09);
+
+  --h0: #ECEBE5;
+  --h1: #CEDBFF;
+  --h2: #8FADFF;
+  --h3: #4E7AF0;
+  --h4: #1E47B5;
+
+  --specular: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --shadow-sm: 0 1px 2px rgba(15, 18, 25, 0.05);
+  --shadow-md: 0 10px 28px -18px rgba(15, 18, 25, 0.22), 0 1px 2px rgba(15, 18, 25, 0.04);
+  --shadow-lg: 0 28px 64px -20px rgba(15, 18, 25, 0.28), 0 0 0 1px rgba(15, 18, 25, 0.07);
+  --grid-dot: rgba(15, 18, 25, 0.045);
+  --hero-glow: radial-gradient(640px 240px at 14% 0%, rgba(37, 87, 214, 0.08), transparent 65%),
+               radial-gradient(500px 220px at 90% 10%, rgba(14, 154, 104, 0.06), transparent 60%);
+}
+
+/* 兼容纯渲染模块仍使用的旧语义色变量，避免两套色板分叉。 */
+[data-theme="dark"] {
+  --brand: var(--accent);
+  --brand-deep: var(--accent-bright);
+  --brand2: var(--violet);
+  --card: var(--surface);
+  --idle: var(--ink-4);
+  --muted: var(--ink-3);
+}
+[data-theme="light"] {
+  --brand: var(--accent);
+  --brand-deep: var(--accent-bright);
+  --brand2: var(--violet);
+  --card: var(--surface);
+  --idle: var(--ink-4);
+  --muted: var(--ink-3);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; }
+body {
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+  transition: background-color 240ms var(--ease), color 240ms var(--ease);
+}
+
+button, input, select {
+  font: inherit;
+  color: inherit;
+}
+button { cursor: pointer; }
+code, .mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.tnum { font-variant-numeric: tabular-nums; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0,0,0,0); white-space: nowrap;
+}
+
+/* Subtle architectural backdrop texture */
+body::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 24px 24px;
+  mask-image: linear-gradient(180deg, rgba(0,0,0,0.65) 0%, rgba(0,0,0,0.12) 60%, transparent 100%);
+  -webkit-mask-image: linear-gradient(180deg, rgba(0,0,0,0.65) 0%, rgba(0,0,0,0.12) 60%, transparent 100%);
+  z-index: 0;
+}
+

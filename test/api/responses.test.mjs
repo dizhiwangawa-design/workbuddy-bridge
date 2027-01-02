@@ -782,6 +782,53 @@ test('Responses 工具历史按 call_id 配对并修复 output 位于 call 之�
   assert.match(prepared.body.messages.at(-1).content, /运行约束/);
 });
 
+test('Responses 历史跳过空内容消息，避免上游报 empty content', () => {
+  const prepared = responses.prepareResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }] },
+      { type: 'reasoning', id: 'rs_empty', summary: [] },
+      // DSH 失败或空白回合会在历史里留下 output_text 为空串的助手消息。
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '' }] },
+      { type: 'message', role: 'assistant', content: '' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '   ' }] },
+      { type: 'message', role: 'user', content: [] },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'continue' }] },
+    ],
+  });
+  assert.deepEqual(
+    prepared.body.messages.map((message) => [message.role, message.content]),
+    [['user', 'first'], ['user', 'continue']],
+  );
+});
+
+test('Responses 空文本助手消息被跳过后工具调用历史仍完整配对', () => {
+  const prepared = responses.prepareResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    input: [
+      { type: 'message', role: 'user', content: 'first' },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'output_text', text: '' },
+          { type: 'function_call', call_id: 'call_empty', name: 'read_file', arguments: '{}' },
+        ],
+      },
+      { type: 'function_call_output', call_id: 'call_empty', output: 'ok' },
+      { type: 'message', role: 'user', content: 'next' },
+    ],
+    tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object' } }],
+  });
+  const messages = prepared.body.messages;
+  assert.equal(messages.some((message) => message.role === 'assistant' && message.content === ''), false);
+  const assistantCalls = messages.filter((message) => message.tool_calls);
+  assert.equal(assistantCalls.length, 1);
+  assert.equal(assistantCalls[0].tool_calls[0].id, 'call_empty');
+  assert.equal(messages.find((message) => message.role === 'tool').tool_call_id, 'call_empty');
+  assert.equal(messages.find((message) => message.role === 'user' && message.content === 'next')?.content, 'next');
+});
+
 test('Responses 工具历史支持 local_shell_call 与 shell_call', () => {
   const prepared = responses.prepareResponsesRequest({
     model: 'deepseek-v4.1-flash',
@@ -2766,16 +2813,66 @@ test('historyForResponse 保留 reasoning 摘要，只更换 item 身份', () =>
   assert.deepEqual(reasoning.summary, [{ type: 'summary_text', text: '先读 a.js' }]);
 });
 
-test('历史 reasoning 不进上游 messages，且不泄漏成可见文本', () => {
+test('历史 reasoning 归一化到 assistant 的 reasoning_content，不泄漏进正文', () => {
   const prepared = responses.prepareResponsesRequest({
     model: 'deepseek-v4.1-flash',
     input: [
-      { type: 'reasoning', summary: [{ type: 'summary_text', text: '先看语法树' }] },
       { type: 'message', role: 'user', content: [{ type: 'input_text', text: '继续' }] },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: '先看语法树' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '在看' }] },
     ],
   });
-  // 上游没有 reasoning 通道；折成 assistant 正文会让模型把自己的思考当成
-  // 「上一轮说过的话」，进而在正文里沿用那个格式 —— 曾把标记泄漏给用户。
-  assert.deepEqual(prepared.body.messages.map((m) => m.role), ['user']);
-  assert.equal(JSON.stringify(prepared.body.messages).includes('先看语法树'), false);
+  // 历史思考走独立的 reasoning_content 字段；折进正文会让模型把自己的思考当成
+  // 「上一轮说过的话」并沿用格式（曾把 <prior_reasoning> 泄漏给用户）。
+  assert.deepEqual(prepared.body.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(prepared.body.messages[1].reasoning_content, '先看语法树');
+  assert.equal(prepared.body.messages[1].content, '在看');
+  assert.equal(
+    JSON.stringify(prepared.body.messages.map((m) => m.content)).includes('先看语法树'),
+    false,
+  );
+});
+
+test('reasoning item 挂到同一轮的工具调用块，跨轮重复副本只留一份', () => {
+  const prepared = responses.prepareResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '读文件' }] },
+      { type: 'reasoning', id: 'rs_1', summary: [{ type: 'summary_text', text: '先读 a.js' }] },
+      { type: 'function_call', name: 'read_file', arguments: '{"path":"a.js"}', call_id: 'call_1' },
+      { type: 'function_call_output', call_id: 'call_1', output: 'ok' },
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '继续' }] },
+      { type: 'reasoning', id: 'rs_2', summary: [{ type: 'summary_text', text: '先读 a.js' }] },
+      { type: 'function_call', name: 'read_file', arguments: '{"path":"a.js"}', call_id: 'call_2' },
+      { type: 'function_call_output', call_id: 'call_2', output: 'ok' },
+    ],
+  });
+  assert.deepEqual(
+    prepared.body.messages.map((m) => m.role),
+    ['user', 'assistant', 'tool', 'user', 'assistant', 'tool'],
+  );
+  assert.equal(prepared.body.messages[1].reasoning_content, '先读 a.js');
+  assert.equal(prepared.body.messages[1].tool_calls[0].function.name, 'read_file');
+  assert.equal('reasoning_content' in prepared.body.messages[4], false);
+});
+
+test('assistant message 内容里的 thinking part 抽到 reasoning_content 并挂回自身', () => {
+  const prepared = responses.prepareResponsesRequest({
+    model: 'deepseek-v4.1-flash',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '继续' }] },
+      {
+        type: 'message',
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '先看调用链' },
+          { type: 'output_text', text: '在看' },
+        ],
+        reasoning_content: '先看调用链',
+      },
+    ],
+  });
+  assert.deepEqual(prepared.body.messages.map((m) => m.role), ['user', 'assistant']);
+  assert.equal(prepared.body.messages[1].reasoning_content, '先看调用链');
+  assert.equal(prepared.body.messages[1].content, '在看');
 });

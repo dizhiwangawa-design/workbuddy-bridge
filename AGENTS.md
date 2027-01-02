@@ -28,8 +28,8 @@ Monorepo、没有前端构建产物。注释与文档用中文，标识符用英
 - 测试：
   ```bash
   npm run typecheck          # 类型
-  node test/run.mjs          # 单元 / CLI 行为（当前 73 项）
-  node test/api/run.mjs      # 协议与运行时（当前 52 个文件 / 693 项，较慢）
+  node test/run.mjs          # 单元 / CLI 行为（当前 63 项）
+  node test/api/run.mjs      # 协议与运行时（当前 61 个文件 / 761 项，不含 dsh-stats-patch，较慢）
   npm test                   # 以上三件事串起来
   npm run build              # tsc 产出 dist/（发布形态）
   npm run test:package       # 真实 npm pack → 临时 node_modules → 启动 CLI
@@ -60,6 +60,7 @@ src/
 │   ├── round-result / deadlines / response-events / history / prepare / ws-session
 │   └── index.ts
 ├── checkin/       多账号签到（TS：client / result / service / index）
+├── login/         网页登录（TS：client / credentials / session / sms / index）
 ├── accounts/      号池（TS）
 │   ├── pool-store / scheduler / lease / cooldown / account-state / usage
 │   ├── pool.ts         兼容入口（配置写、面板视图、再导出）
@@ -85,7 +86,7 @@ src/
 
 ### 模块规则
 
-1. 域模块（`turn/`、`responses/`、`accounts/`、`admin/`）**只能从 `index.ts` 被引用**，
+1. 域模块（`turn/`、`responses/`、`accounts/`、`admin/`、`login/`）**只能从 `index.ts` 被引用**，
    协议层/运行时不得深引内部文件。
 2. `turn/` 内部只允许相对引用自己；`decision.ts` 不得依赖台账、控制器或预算实现。
 3. 新代码写 `.ts`，import 写全扩展名（`from './turn/index.ts'`）。
@@ -166,8 +167,9 @@ src/
 - 断言面向**行为与协议字段**（事件类型、顺序、状态码、错误码），不要锁死实现字符串。
 - 新增域模块必须更新 `turn-architecture` 边界用例；新增静态资源必须同步
   `public/index.html` 引用（测试会校验「引用的文件都存在」）。
-- 当前基线：`node test/run.mjs` 73 项全绿；`node test/api/run.mjs` 52 个文件
-  `fail 0`。低于这个基线视为回归。
+- 当前基线：`node test/run.mjs` 63 项全绿；`node test/api/run.mjs` 除依赖外部包
+  `@deepseek-ai/dsh-llm` 的 `dsh-stats-patch.test.mjs` 外，60 个文件 / 761 项 `fail 0`
+  （未安装该依赖时该文件会在导入阶段失败，先确认与改动无关）。低于这个基线视为回归。
 
 改动的专项检查：
 

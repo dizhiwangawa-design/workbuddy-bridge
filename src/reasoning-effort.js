@@ -195,11 +195,14 @@ export function budgetEffort(thinking) {
     throw bad('thinking.type is required');
   }
   if (thinking.type === 'disabled') return 'none';
-  if (thinking.type !== 'enabled') {
+  // Claude Code 2.1+ 默认发 type:'adaptive' 并配合 output_config.effort 控制档位，
+  // 不一定携带 budget_tokens；把它当成上游未识别而拒绝 400 会被客户端误报成模型不存在。
+  if (thinking.type !== 'enabled' && thinking.type !== 'adaptive') {
     throw bad(`unknown thinking.type: ${JSON.stringify(thinking.type)}`);
   }
 
   const budget = thinking.budget_tokens;
+  if (thinking.type === 'adaptive' && (budget === undefined || budget === null)) return 'high';
   if (!Number.isSafeInteger(budget) || budget < 0) {
     throw bad('thinking.budget_tokens must be a non-negative integer');
   }

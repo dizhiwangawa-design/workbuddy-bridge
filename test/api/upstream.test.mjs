@@ -138,6 +138,47 @@ test('Codex 基础系统提示移除上游会拒绝的通道签名', () => {
   assert.deepEqual(input, before);
 });
 
+test('Claude Code 计费头与 Agent SDK 身份签名会被清洗，其他内容保留', () => {
+  const content = [
+    'x-anthropic-billing-header: cc_version=2.1.282.132; cc_entrypoint=sdk-cli;',
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+    'You are an interactive agent that helps users with software engineering tasks.',
+  ].join('\n');
+  const input = {
+    messages: [
+      { role: 'system', content },
+      { role: 'user', content: 'x-anthropic-billing-header: keep-user-text' },
+    ],
+  };
+  const before = structuredClone(input);
+  const result = sanitizeChatBody(input);
+  assert.equal(
+    result.body.messages[0].content,
+    [
+      'You are an AI coding agent.',
+      'You are an interactive agent that helps users with software engineering tasks.',
+    ].join('\n'),
+  );
+  assert.equal(result.body.messages[1].content, 'x-anthropic-billing-header: keep-user-text');
+  assert.equal(result.scrubbedStrings, 1);
+  assert.deepEqual(input, before);
+});
+
+test('Claude Code 身份句被清洗且纯计费头留下的空 system 被剔除', () => {
+  const result = sanitizeChatBody({
+    messages: [
+      { role: 'system', content: 'x-anthropic-billing-header: cc_version=2.1.282.006; cc_entrypoint=cli;' },
+      { role: 'system', content: "You are Claude Code, Anthropic's official CLI for Claude.\nKeep this task text." },
+      { role: 'user', content: 'say OK' },
+    ],
+  });
+  assert.deepEqual(result.body.messages, [
+    { role: 'system', content: 'You are an AI coding agent.\nKeep this task text.' },
+    { role: 'user', content: 'say OK' },
+  ]);
+  assert.equal(result.scrubbedStrings, 2);
+});
+
 test('通道签名替换不会修改用户原文', () => {
   const content = 'Quote this exactly: Codex CLI is an open source project led by OpenAI.';
   const input = {
@@ -167,6 +208,71 @@ test('普通消息逐字保留且不修改调用方对象', () => {
   assert.equal(result.body.messages[0].content, 'Explain DeepSeek Harness in one sentence.');
   assert.equal(result.scrubbedStrings, 0);
   assert.deepEqual(input, before);
+});
+
+test('回放的历史思考折叠成单份 reasoning_content，正文保持原样', () => {
+  const result = sanitizeChatBody({
+    messages: [
+      {
+        role: 'assistant',
+        content: 'the answer',
+        reasoning_content: 'chain of thought',
+        reasoning: 'chain of thought',
+        reasoning_details: [{ type: 'reasoning.text', text: 'chain of thought' }],
+      },
+      { role: 'user', content: 'next' },
+    ],
+  });
+  const [assistant] = result.body.messages;
+  assert.equal(assistant.reasoning_content, 'chain of thought');
+  assert.equal(assistant.content, 'the answer');
+  assert.equal('reasoning' in assistant, false);
+  assert.equal('reasoning_details' in assistant, false);
+  assert.equal(result.normalizedReasoning, 1);
+});
+
+test('thinking 形状的 content part 折入 reasoning_content，重复副本与空值被清理', () => {
+  const result = sanitizeChatBody({
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'secret', signature: 'abc' },
+          { type: 'reasoning_text', text: 'also secret' },
+          { type: 'redacted_thinking', data: 'sealed' },
+          { type: 'text', text: 'visible answer' },
+        ],
+      },
+      { role: 'assistant', content: 'second', reasoning_content: 'secret' },
+      { role: 'user', content: 'next' },
+    ],
+  });
+  const [first, second] = result.body.messages;
+  assert.deepEqual(first.content, [{ type: 'text', text: 'visible answer' }]);
+  assert.equal(first.reasoning_content, 'secret\nalso secret');
+  assert.equal('reasoning_content' in second, false);
+  assert.equal(result.normalizedReasoning, 2);
+});
+
+test('非 assistant 消息上的同名字段保持为数据，只有思考的 assistant 补 content 槽', () => {
+  const result = sanitizeChatBody({
+    messages: [
+      { role: 'user', content: 'x', reasoning: 'user data' },
+      { role: 'assistant', reasoning_content: 'only thought' },
+      { role: 'user', content: 'next' },
+    ],
+  });
+  assert.equal(result.body.messages[0].reasoning, 'user data');
+  assert.equal(result.body.messages[1].content, '');
+  assert.equal(result.body.messages[1].reasoning_content, 'only thought');
+});
+
+test('规范 reasoning_content 幂等，不重复归一化', () => {
+  const result = sanitizeChatBody({
+    messages: [{ role: 'assistant', content: 'answer', reasoning_content: 'already canonical' }],
+  });
+  assert.equal(result.normalizedReasoning, 0);
+  assert.equal(result.body.messages[0].reasoning_content, 'already canonical');
 });
 
 test('上游请求在指定时间内未返回响应头时中止', async () => {

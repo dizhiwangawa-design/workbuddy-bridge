@@ -8,7 +8,7 @@
 
 import { readAccountCredentials, refreshAccountCredentials } from '../auth-store.js';
 import { createUpstreamClient } from '../upstream-client.js';
-import { poolView, updateAccount } from '../accounts/index.ts';
+import { loadPool, poolView, savePool, updateAccount } from '../accounts/index.ts';
 import {
   DEFAULT_TIMEOUT_MS,
   FREE_PACKAGE_CODES,
@@ -35,6 +35,7 @@ import {
   parseSummary,
   summarizePackages,
 } from './result.ts';
+import { recordCreditSnapshot } from './history.ts';
 
 export type CreditsOptions = CreditRefreshOptions;
 
@@ -260,17 +261,35 @@ interface CacheEntry {
 
 /** 仅当前进程内存态：重启自动清空；ttl 内命中不触碰上游。 */
 const cache = new Map<string, CacheEntry>();
-/** 同账号查询复用：键是账号名，调用方不需要感知内部 Promise。 */
+/** 同账号普通查询复用：键是账号名，调用方不需要感知内部 Promise。 */
 const inflight = new Map<string, Promise<AccountCredits>>();
+/** 最近一次查询的 Promise；强制刷新也登记在这里，让并发普通读取等待最新结果。 */
+const latestInflight = new Map<string, Promise<AccountCredits>>();
+/** 缓存命中的结果不属于一次新观测，不能推进积分历史或刷新覆盖率。 */
+const cacheHitResults = new WeakSet<object>();
+/** 记录每个结果真正取自上游/缓存的时刻，共享 in-flight 不会重复写入历史。 */
+const fetchedAtByResult = new WeakMap<object, number>();
+/**
+ * 每个账号最近一次查询的发起序号。慢的旧请求晚返回时，不能把已经完成的
+ * force 刷新重新覆盖回旧余额。
+ */
+const queryVersion = new Map<string, number>();
 
 export function invalidateAccountCredits(account: string): void {
   cache.delete(account);
   inflight.delete(account);
+  latestInflight.delete(account);
+  // 单调递增而不是删除：作废旧请求时保留代数，后续新查询不会与旧请求碰撞。
+  queryVersion.set(account, (queryVersion.get(account) || 0) + 1);
 }
 
 export function invalidateAllCredits(): void {
   cache.clear();
   inflight.clear();
+  latestInflight.clear();
+  for (const account of queryVersion.keys()) {
+    queryVersion.set(account, (queryVersion.get(account) || 0) + 1);
+  }
 }
 
 export async function queryAccountCredits(account: string, options: CreditsOptions = {}): Promise<AccountCredits> {
@@ -278,16 +297,37 @@ export async function queryAccountCredits(account: string, options: CreditsOptio
   const ttl = Number(options.cacheTtlMs) > 0 ? Number(options.cacheTtlMs) : DEFAULT_CACHE_TTL_MS;
   if (!options.force) {
     const hit = cache.get(account);
-    if (hit && now - hit.at < ttl) return { ...hit.value, stale: false };
-    const pending = inflight.get(account);
+    if (hit && now - hit.at < ttl) {
+      const value = { ...hit.value, stale: false };
+      cacheHitResults.add(value);
+      fetchedAtByResult.set(value, hit.at);
+      return value;
+    }
+    // 普通读取优先等待当前最新的请求，包括正在进行的强制刷新；
+    // 不能复用 force 之前就已存在的旧 in-flight，否则刷新结果与普通读会短暂分叉。
+    const pending = latestInflight.get(account);
     if (pending) return pending;
+  } else {
+    // force 一开始就撤掉旧条目；并发普通读取不能再命中刷新前的 TTL 缓存。
+    cache.delete(account);
   }
 
-  const task = queryAccount(account, options).then((value) => {
+  const version = (queryVersion.get(account) || 0) + 1;
+  queryVersion.set(account, version);
+  const task: Promise<AccountCredits> = queryAccount(account, options).then((value) => {
     // 慢请求不能用发起时刻当缓存起点，否则实际 TTL 会被上游耗时吃掉。
-    cache.set(account, { at: (options.now || Date.now)(), value });
-    // 自动停用：默认关闭，且只对成功、非不限量、余额严格为 0 的个人账号生效。
-    if (options.autoDisableOnZero === true && value.ok && value.kind === 'personal'
+    // 但更晚发起的查询已经成功时，这个旧结果只能返回给调用方，不能再改缓存，
+    // 也不能触发停用或进入积分历史（否则会把旧余额当成新消耗）。
+    const current = queryVersion.get(account) === version;
+    const checkedAt = (options.now || Date.now)();
+    fetchedAtByResult.set(value, checkedAt);
+    if (current) {
+      cache.set(account, { at: checkedAt, value });
+    } else {
+      value = { ...value, stale: true };
+    }
+    // 自动停用：默认关闭，只对当前有效的成功个人零余额触发；迟到旧结果不算。
+    if (current && options.autoDisableOnZero === true && value.ok && value.kind === 'personal'
         && !value.unlimited && value.usageLeft === 0) {
       const disable = options.disableAccount || ((name: string) => updateAccount(name, { enabled: false }));
       // 停用可能落盘失败，也可能返回 rejected Promise；两种失败都不能改变查询结果，
@@ -301,8 +341,10 @@ export async function queryAccountCredits(account: string, options: CreditsOptio
     return value;
   }).finally(() => {
     if (inflight.get(account) === task) inflight.delete(account);
+    if (latestInflight.get(account) === task) latestInflight.delete(account);
   });
   inflight.set(account, task);
+  latestInflight.set(account, task);
   return task;
 }
 
@@ -322,7 +364,7 @@ export async function refreshCredits(options: CreditsOptions = {}): Promise<Cred
   });
   await Promise.all(workers);
   const aggregate = aggregateCredits(results);
-  return {
+  const snapshot: CreditsSnapshot = {
     ok: true,
     updatedAt: (options.now || Date.now)(),
     total: aggregate.total,
@@ -332,4 +374,29 @@ export async function refreshCredits(options: CreditsOptions = {}): Promise<Cred
     autoDisableOnZero: options.autoDisableOnZero === true,
     ttlMs: Number(options.cacheTtlMs) > 0 ? Number(options.cacheTtlMs) : DEFAULT_CACHE_TTL_MS,
   };
+  // 历史属于统计而不是查询本身；落盘失败不能改变本次积分结果。只有整批都
+  // 来自真实查询才写：缓存命中不是新观测，含迟到账号则可能污染差值。
+  const allFresh = results.length > 0
+    && results.every((row) => !row.stale && !cacheHitResults.has(row));
+  if (allFresh) {
+    try {
+      const pool = loadPool();
+      if (!pool.series) pool.series = {};
+      const previous = pool.series.creditHistory;
+      const before = Number(previous?.lastAt) || 0;
+      const historyAt = Math.max(...results.map((row) => fetchedAtByResult.get(row) || snapshot.updatedAt));
+      const next = recordCreditSnapshot(previous, { ...snapshot, updatedAt: historyAt }, {
+        scopeComplete: !(options.accounts && options.accounts.length),
+      });
+      if (previous !== next && (next.lastAt > before || !previous)) {
+        pool.series.creditHistory = next;
+        // 积分历史低频且用户会把它当作刷新结果；立即落盘，避免刷新后马上
+        // 重启时只剩内存里的新点。写失败由 savePool 保留脏标记，不影响响应。
+        savePool(pool);
+      }
+    } catch {
+      /* 统计写入失败不影响余额返回 */
+    }
+  }
+  return snapshot;
 }

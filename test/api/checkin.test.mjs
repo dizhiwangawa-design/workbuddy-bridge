@@ -133,6 +133,21 @@ test('业务码 1001 视为今日已领，不是失败', async () => {
   });
 });
 
+test('线上实测形态：HTTP 400 + code 10001 也视为今日已领', async () => {
+  // 规格文档写的是 1001，但真实响应是 HTTP 400 / code 10001
+  // 「今天已签到，请明天再来」。已签到是正常终态，不能因为 HTTP 400 就被判成失败。
+  writeCredential('ac-a');
+  await withUpstream({
+    [STATUS_PATH]: () => statusBody(),
+    [CLAIM_PATH]: () => ({ status: 400, body: { code: 10001, msg: '今天已签到，请明天再来' } }),
+  }, async (baseUrl) => {
+    const got = await checkin.checkinForAccount('ac-a', { baseUrl });
+    assert.equal(got.outcome, 'already_claimed');
+    assert.equal(got.ok, true, '已签到是正常终态，不是失败');
+    assert.equal(got.code, 10001);
+  });
+});
+
 test('业务码 1002 与 1003 映射为对应失败状态', async () => {
   writeCredential('ne-a');
   await withUpstream({

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const render = await import('../../src/admin/public/scripts/credits-render.js');
-const accountsRender = await import('../../src/admin/public/scripts/accounts-render.js');
+const render = await import('../../src/admin/public/scripts/credits-render.ts');
+const accountsRender = await import('../../src/admin/public/scripts/accounts-render.ts');
 
 test('总积分完整/部分/失败/不限量/无账号状态分开，且不把失败或不限量算成 0', () => {
   const complete = render.summaryView({

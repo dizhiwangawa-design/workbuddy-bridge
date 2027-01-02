@@ -143,6 +143,9 @@ export function recordUsageSample(pool: any, account: string, e: any, result: an
       apiProtocol: result?.meta?.apiProtocol || '',
       clientKeyId: result?.meta?.clientKeyId || '',
       clientKeyName: result?.meta?.clientKeyName || '',
+      traceId: result?.meta?.traceId || '',
+      attempt: result?.meta?.attempt || 1,
+      summary: result?.meta?.summary || null,
     },
     at,
   );
